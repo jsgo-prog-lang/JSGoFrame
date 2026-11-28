@@ -154,7 +154,7 @@ class App {
         sync.unlock(this.guard);
 
         if (this.accessLog) {
-            logAccess(ctx, resp.status, time.monotonic() - started);
+            logAccess(ctx, resp.status, (time.monotonic() - started) / 1000000);
         }
         return resp;
     }
@@ -212,14 +212,6 @@ class App {
     route(ctx: Ctx): Response {
         let m = this.router.match(ctx.request.method, ctx.request.path);
         if (m.kind == 2) {
-            // The params are copied into the context so a handler sees
-            // them through ctx.param(name) like everything else.
-            let i: int32 = 0;
-            while (i < m.params.length) {
-                // maps have no iterator, so the keys the router filled
-                // are read back through the route's own pattern.
-                i = i + 1;
-            }
             copyParams(ctx, m);
             return m.route.handler(ctx);
         }
@@ -258,7 +250,7 @@ class App {
     // drain waits until no request is in flight, or until timeoutMs
     // has elapsed. It reports whether the server emptied in time.
     drain(timeoutMs: int64): bool {
-        let deadline = time.monotonic() + timeoutMs;
+        let deadline = time.monotonic() + timeoutMs * 1000000;
         while (this.inFlightCount() > 0) {
             if (time.monotonic() >= deadline) {
                 return false;

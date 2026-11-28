@@ -165,17 +165,17 @@ JSGoFrame.preflight(ctx, cors);           // answers an OPTIONS preflight
 ```jsgo
 let v = JSGoFrame.newValidator();
 v.required("title", body);
-v.minLen("title", body, 3);
-v.maxLen("title", body, 200);
-v.range("age", age, 0, 120);
+v.minLength("title", body, 3);
+v.maxLength("title", body, 200);
+v.inRange("age", age, 0, 120);
 v.oneOf("status", status, "open", "closed");
-v.email("contact", email);
+v.isEmail("contact", email);
 if (!v.ok()) {
     return ctx.error(400, "validation_failed", v.firstError());
 }
 ```
 
-`Validator` collects every problem instead of stopping at the first, so a client gets the full list. `v.errors()` returns the `[]string` of messages.
+`Validator` collects every problem instead of stopping at the first, so a client gets the full list. `v.allErrors()` returns the `[]string` of messages.
 
 ## Logging
 
