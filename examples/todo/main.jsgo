@@ -5,7 +5,7 @@
 // part of it, so it references the framework's declarations directly.
 // In your own project, install the package and write instead:
 //
-//     import "github.com/jsgo-prog-lang/JSGoFrame";
+//     import "JSGoFrame";
 //     ...
 //     let app = JSGoFrame.newApp();
 //
