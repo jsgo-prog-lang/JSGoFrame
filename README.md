@@ -3,7 +3,7 @@
 A web framework for [JSGo](https://github.com/jsgo-prog-lang/jsgo). Routing, security headers, CORS, rate limiting, validation, and request logging — with an Express-style API, but stricter and safer by default.
 
 ```jsgo
-import "JSGoFrame";
+import "github.com/jsgo-prog-lang/JSGoFrame";
 
 function main() {
     let app = JSGoFrame.newApp();
@@ -34,7 +34,7 @@ jsgo get github.com/jsgo-prog-lang/JSGoFrame
 ```
 
 ```jsgo
-import "JSGoFrame";
+import "github.com/jsgo-prog-lang/JSGoFrame";
 
 function main() {
     let app = JSGoFrame.newApp();
@@ -47,7 +47,7 @@ The plain import binds the repository's last path segment as the call namespace 
 ## Quick start
 
 ```jsgo
-import "JSGoFrame";
+import "github.com/jsgo-prog-lang/JSGoFrame";
 import "http";
 import "json";
 
