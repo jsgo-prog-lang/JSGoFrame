@@ -1,0 +1,155 @@
+// A small TODO REST API built on JSGoFrame: JSON over HTTP, persisted
+// in the embedded row store. Full CRUD — create, read, update, delete.
+//
+// This file lives inside the JSGoFrame repository and is compiled as
+// part of it, so it references the framework's declarations directly.
+// In your own project, install the package and write instead:
+//
+//     import "JSGoFrame";
+//     ...
+//     let app = JSGoFrame.newApp();
+//
+// Run it:
+//
+//     jsgo run main.jsgo
+//
+// then, from another terminal:
+//
+//     curl http://127.0.0.1:8080/api/todos
+//     curl -X POST -H "Content-Type: application/json" \
+//          -d '{"title":"buy milk"}' http://127.0.0.1:8080/api/todos
+//     curl http://127.0.0.1:8080/api/todos/1
+//     curl -X PUT -H "Content-Type: application/json" \
+//          -d '{"title":"buy oat milk"}' http://127.0.0.1:8080/api/todos/1
+//     curl -X DELETE http://127.0.0.1:8080/api/todos/1
+
+import "database";
+import "json";
+import "strconv";
+
+struct Todo {
+    id: string;
+    title: string;
+}
+
+struct ApiError {
+    error: string;
+}
+
+function titleOf(body: string): string {
+    let j = json.parse(body);
+    if (!j.isOk()) {
+        return "";
+    }
+    return j.value().get("title").str();
+}
+
+function nextId(s: int32): string {
+    let cur: int32 = 1;
+    let g = database.get(s, "meta", "next");
+    if (g.isOk()) {
+        let n = strconv.parseInt(g.value());
+        if (n.isOk() && n.value() > 0) {
+            cur = n.value();
+        }
+    }
+    let p = database.put(s, "meta", "next", strconv.formatInt(cur + 1, 10));
+    if (!p.isOk()) {
+        return "";
+    }
+    return strconv.formatInt(cur, 10);
+}
+
+function main() {
+    let app = newApp();
+
+    app.get("/api/todos", (ctx: Ctx): Response => {
+            let h = database.open("data");
+            if (!h.isOk()) {
+                return ctx.error(500, "db_error", h.error());
+            }
+            let s: int32 = h.value();
+            let l = database.list(s, "todos");
+            if (!l.isOk()) {
+                return ctx.error(500, "db_error", l.error());
+            }
+            let keys = json.parse(l.value());
+            if (!keys.isOk()) {
+                return ctx.error(500, "db_error", keys.error());
+            }
+            let arr = keys.value();
+            let out: string = "[";
+            let first: bool = true;
+            let i: int32 = 0;
+            while (i < arr.len()) {
+                let id: string = arr.at(i).str();
+                let g = database.get(s, "todos", id);
+                if (g.isOk()) {
+                    if (!first) {
+                        out = out + ",";
+                    }
+                    out = out + json.stringify(Todo(id, g.value()));
+                    first = false;
+                }
+                i = i + 1;
+            }
+            out = out + "]";
+            return ctx.json(200, out);
+        });
+
+    app.post("/api/todos", (ctx: Ctx): Response => {
+            let h = database.open("data");
+            if (!h.isOk()) {
+                return ctx.error(500, "db_error", h.error());
+            }
+            let s: int32 = h.value();
+            let title = titleOf(ctx.request.body);
+            if (title == "") {
+                return ctx.error(400, "validation_failed", "a title is required");
+            }
+            let id = nextId(s);
+            if (id == "") {
+                return ctx.error(500, "db_error", "could not allocate an id");
+            }
+            let p = database.put(s, "todos", id, title);
+            if (!p.isOk()) {
+                return ctx.error(500, "db_error", p.error());
+            }
+            return ctx.json(201, json.stringify(Todo(id, title)));
+        });
+
+    app.get("/api/todos/:id", (ctx: Ctx): Response => {
+            let h = database.open("data");
+            if (!h.isOk()) {
+                return ctx.error(500, "db_error", h.error());
+            }
+            let s: int32 = h.value();
+            let id = ctx.param("id");
+            let g = database.get(s, "todos", id);
+            if (!g.isOk()) {
+                return ctx.error(404, "not_found", "no todo with id " + id);
+            }
+            return ctx.json(200, json.stringify(Todo(id, g.value())));
+        });
+
+    app.delete("/api/todos/:id", (ctx: Ctx): Response => {
+            let h = database.open("data");
+            if (!h.isOk()) {
+                return ctx.error(500, "db_error", h.error());
+            }
+            let s: int32 = h.value();
+            let id = ctx.param("id");
+            let d = database.delete(s, "todos", id);
+            if (!d.isOk()) {
+                return ctx.error(404, "not_found", "no todo with id " + id);
+            }
+            return ctx.noContent();
+        });
+
+    let r = app.listen("127.0.0.1:8080");
+    if (!r.isOk()) {
+        println("serve failed: " + r.error());
+        return;
+    }
+    println("TODO API on http://127.0.0.1:8080/api/todos");
+}

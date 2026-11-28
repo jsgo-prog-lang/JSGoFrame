@@ -1,0 +1,5 @@
+.jsgo-build/
+*.test
+JSGoFrame-test
+app-test
+EOF

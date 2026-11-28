@@ -1,0 +1,212 @@
+// JSGoFrame — security, on by default.
+//
+// Express ships none of this: a secure Express app assembles helmet,
+// cors, express-rate-limit and a body parser with an explicit limit,
+// and csurf — the CSRF recommendation — was deprecated without
+// replacement. Here the same protections are applied to every response
+// and every request unless a handler deliberately opts out.
+//
+// One limitation is structural rather than a design choice: the
+// runtime exposes no peer address to Request, so per-IP rate limiting
+// is impossible in this language today. Rather than pretend, the
+// limiter keys on whatever the caller supplies — by default a single
+// global bucket, which still caps total load — and documents how to
+// key it on an API token instead.
+
+import "strconv";
+import "strings";
+import "sync";
+import "time";
+
+// applySecurityHeaders adds the default response headers. They are
+// set on every response the framework builds; a handler may override
+// one through ctx.out, which is applied afterwards.
+function applySecurityHeaders(h: Headers): void {
+    // Stop a response from being sniffed into a different type.
+    h.set("X-Content-Type-Options", "nosniff");
+    // Refuse framing outright; an API has no reason to be embedded.
+    h.set("X-Frame-Options", "DENY");
+    // Send no referrer at all — the default leaks the caller's URL.
+    h.set("Referrer-Policy", "no-referrer");
+    // Do not let a cross-origin opener reach back into this window.
+    h.set("Cross-Origin-Opener-Policy", "same-origin");
+    // Refuse Flash/PDF cross-domain policies.
+    h.set("X-Permitted-Cross-Domain-Policies", "none");
+}
+
+// Cors describes cross-origin policy. The zero value is the safe one:
+// no CORS headers at all, which means same-origin only.
+struct Cors {
+    enabled: bool;
+    origins: []string;
+    methods: []string;
+    headers: []string;
+    credentials: bool;
+    maxAge: int32;
+}
+
+// corsSameOrigin returns the default: cross-origin requests refused.
+function corsSameOrigin(): Cors {
+    return Cors(false, [], [], [], false, 0);
+}
+
+// corsOpen allows any origin. It exists because a public read-only API
+// genuinely wants that, but it is never the default: with credentials
+// it would let any site act as the user.
+function corsOpen(): Cors {
+    return Cors(true, ["*"], ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], ["Content-Type", "Authorization"], false, 600);
+}
+
+// corsWith builds a policy for a known set of origins.
+function corsWith(origins: []string, methods: []string, headers: []string): Cors {
+    return Cors(true, origins, methods, headers, false, 600);
+}
+
+// applyCors writes the CORS headers for one request, or reports that
+// the request is refused. A disallowed origin gets no CORS headers at
+// all — the browser then blocks it — which is the correct answer, not
+// an error page the caller can read.
+function applyCors(ctx: Ctx, c: Cors): bool {
+    if (!c.enabled) {
+        return true;
+    }
+    let origin = ctx.header("origin");
+    if (origin == "") {
+        // Not a cross-origin request; nothing to allow or refuse.
+        return true;
+    }
+    if (!originAllowed(origin, c.origins)) {
+        return false;
+    }
+    if (c.origins.length == 1 && c.origins[0] == "*") {
+        ctx.setHeader("Access-Control-Allow-Origin", "*");
+    } else {
+        ctx.setHeader("Access-Control-Allow-Origin", origin);
+        ctx.setHeader("Vary", "Origin");
+    }
+    if (c.credentials) {
+        ctx.setHeader("Access-Control-Allow-Credentials", "true");
+    }
+    if (c.methods.length > 0) {
+        ctx.setHeader("Access-Control-Allow-Methods", strings.join(c.methods, ", "));
+    }
+    if (c.headers.length > 0) {
+        ctx.setHeader("Access-Control-Allow-Headers", strings.join(c.headers, ", "));
+    }
+    if (c.maxAge > 0) {
+        ctx.setHeader("Access-Control-Max-Age", strconv.formatInt(c.maxAge, 10));
+    }
+    return true;
+}
+
+// originAllowed reports whether an Origin header is on the list. "*"
+// matches everything; otherwise the comparison is exact, because a
+// prefix or substring match is how origin checks get bypassed.
+function originAllowed(origin: string, allowed: []string): bool {
+    let i: int32 = 0;
+    let n: int32 = allowed.length;
+    while (i < n) {
+        if (allowed[i] == "*" || allowed[i] == origin) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// preflight answers an OPTIONS request when CORS is enabled. It is
+// called before routing so a preflight never needs a matching route.
+function preflight(ctx: Ctx): Response {
+    let h: Headers = new Headers();
+    applySecurityHeaders(h);
+    let i: int32 = 0;
+    let n: int32 = ctx.out.ks.length;
+    while (i < n) {
+        let k = ctx.out.ks[i];
+        h.set(k, ctx.out.vs[k]);
+        i = i + 1;
+    }
+    h.set("X-Request-Id", ctx.requestId);
+    return Response(204, h.toMap(), "");
+}
+
+// ------------------------------------------------------------------
+// Rate limiting
+// ------------------------------------------------------------------
+
+// RateLimiter is a fixed-window counter. A fixed window is chosen over
+// a sliding log because it needs two numbers instead of a timestamp
+// per request, and the failure mode — a burst at a window boundary —
+// is bounded by the same max the window already allows.
+class RateLimiter {
+    windowMs: int64;
+    max: int32;
+    count: int32;
+    windowStart: int64;
+    mutex: int32;
+
+    constructor(windowMs: int64, max: int32) {
+        this.windowMs = windowMs;
+        this.max = max;
+        this.count = 0;
+        this.windowStart = time.now();
+        this.mutex = sync.mutex();
+    }
+
+    // allow records one request and reports whether it is within the
+    // budget. The counter is guarded because the scheduler may park
+    // between reads once tasks interleave.
+    allow(): bool {
+        sync.lock(this.mutex);
+        let ok = this.allowLocked();
+        sync.unlock(this.mutex);
+        return ok;
+    }
+
+    allowLocked(): bool {
+        let now = time.now();
+        if (now - this.windowStart >= this.windowMs) {
+            this.windowStart = now;
+            this.count = 0;
+        }
+        if (this.count >= this.max) {
+            return false;
+        }
+        this.count = this.count + 1;
+        return true;
+    }
+
+    // retryAfterMs reports how long until the current window rolls
+    // over, for the Retry-After header. Zero when under the limit.
+    retryAfterMs(): int64 {
+        sync.lock(this.mutex);
+        let left = this.windowMs - (time.now() - this.windowStart);
+        sync.unlock(this.mutex);
+        if (left < 0) {
+            return 0;
+        }
+        return left;
+    }
+}
+
+// ------------------------------------------------------------------
+// Body size
+// ------------------------------------------------------------------
+
+// defaultBodyLimit is the framework's own cap on a request body, in
+// bytes. A function rather than a constant because JSGo has no
+// top-level constants. The runtime already refuses anything over
+// 16 MB with a 413; this is the tighter, API-shaped default, so a
+// runaway client is rejected before its payload is ever parsed as
+// JSON.
+function defaultBodyLimit(): int32 {
+    return 1048576;
+}
+
+// bodyTooLarge reports whether a request exceeds the configured cap.
+function bodyTooLarge(req: Request, limit: int32): bool {
+    if (limit <= 0) {
+        return false;
+    }
+    return req.body.length > limit;
+}

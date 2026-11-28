@@ -1,0 +1,45 @@
+// JSGoFrame — request logging.
+//
+// Express logs nothing by default: a production app pulls in morgan
+// or pino, wires it into middleware, and usually still has to add a
+// request id by hand so a line can be correlated with a response.
+//
+// JSGoFrame writes one structured line per request, always carrying the
+// request id that also goes out in the X-Request-Id response header.
+// The shape is fixed — key=value pairs after a message — so it greps
+// and parses the same way everywhere, and the id ties a 500 in the
+// logs back to the 500 the client saw.
+
+import "logging";
+import "strconv";
+
+// logAccess records one completed request. durationMs is measured
+// with the monotonic clock, so a wall-clock adjustment cannot make a
+// request appear to take a negative or absurd amount of time.
+function logAccess(ctx: Ctx, status: int32, durationMs: int64): void {
+    let line = "msg=request"
+    + " method=" + ctx.request.method
+    + " path=" + ctx.request.path
+    + " status=" + strconv.formatInt(status, 10)
+    + " duration_ms=" + strconv.formatInt(int32(durationMs), 10)
+    + " request_id=" + ctx.requestId;
+    if (status >= 500) {
+        logging.error(line);
+    } else if (status >= 400) {
+        logging.warn(line);
+    } else {
+        logging.info(line);
+    }
+}
+
+// logGuard records a request that never reached a route — an oversized
+// body, a refused origin, a throttled caller — so a rejection is as
+// visible as a success rather than disappearing between the two.
+function logGuard(ctx: Ctx, reason: string, status: int32): void {
+    let line = "msg=blocked"
+    + " reason=" + reason
+    + " status=" + strconv.formatInt(status, 10)
+    + " path=" + ctx.request.path
+    + " request_id=" + ctx.requestId;
+    logging.warn(line);
+}

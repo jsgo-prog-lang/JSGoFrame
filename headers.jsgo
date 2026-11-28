@@ -1,0 +1,73 @@
+// JSGoFrame — response headers.
+//
+// JSGo maps expose only has/delete/get/set/length: there is no map
+// iterator (for-in is not in the grammar). Two consequences shape
+// this file:
+//
+//   - a map cannot be copied or merged, so a helper that wants to add
+//     one header to an existing set has no way to read the old ones;
+//   - the runtime lowercases every *request* header name on arrival,
+//     so request lookup needs no iteration at all — only response
+//     headers need the treatment below.
+//
+// Headers therefore keeps its own key order in an array alongside the
+// map. toMap() can then rebuild the complete set on demand, which is
+// what makes "add one header" possible at all.
+
+class Headers {
+    ks: []string;
+    vs: map[string]string;
+
+    constructor() {
+        this.ks = [];
+        let empty: map[string]string = {};
+        this.vs = empty;
+    }
+
+    // set records a header. Replacing an existing name keeps its
+    // original position, so a header set twice does not move around.
+    set(name: string, value: string): Headers {
+        if (!this.vs.has(name)) {
+            this.ks.push(name);
+        }
+        this.vs[name] = value;
+        return this;
+    }
+
+    // has reports whether a header name is present.
+    has(name: string): bool {
+        return this.vs.has(name);
+    }
+
+    // get returns the header value, or "" when absent.
+    get(name: string): string {
+        if (this.vs.has(name)) {
+            return this.vs[name];
+        }
+        return "";
+    }
+
+    // toMap rebuilds the full map in insertion order.
+    toMap(): map[string]string {
+        let out: map[string]string = {};
+        let i: int32 = 0;
+        let n: int32 = this.ks.length;
+        while (i < n) {
+            let k = this.ks[i];
+            out[k] = this.vs[k];
+            i = i + 1;
+        }
+        return out;
+    }
+
+    // count returns how many headers are set.
+    count(): int32 {
+        return this.ks.length;
+    }
+}
+
+// newHeaders is the empty set, for callers that prefer a function to
+// `new Headers()`.
+function newHeaders(): Headers {
+    return new Headers();
+}

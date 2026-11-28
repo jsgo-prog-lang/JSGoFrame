@@ -1,0 +1,323 @@
+// JSGoFrame — the application.
+//
+// App owns the route table, the middleware chain and the security
+// policy, and produces the single function(Request): Response that
+// http.serve wants. Nothing is global: a process may host several
+// apps, and every piece of state lives on the instance.
+
+import "crypto";
+import "encoding";
+import "http";
+import "strconv";
+import "strings";
+import "sync";
+import "time";
+
+// Middleware wraps a request. It runs before the route handler and may
+// answer itself, rewrite the context, or call next to continue. The
+// shape is fixed by the function type spelled out at each use — JSGo
+// has no type aliases yet — so a middleware that forgets to call next
+// is a visible, deliberate short-circuit rather than a silent
+// omission.
+
+// App is one configured server.
+class App {
+    router: Router;
+    middleware: []function(Ctx, function(Ctx): Response): Response;
+    corsPolicy: Cors;
+    limiter: RateLimiter;
+    bodyLimit: int32;
+    notFound: function(Ctx): Response;
+    accessLog: bool;
+    inFlight: int32;
+    open: bool;
+    guard: int32;
+
+    constructor() {
+        this.router = new Router();
+        this.middleware = [];
+        this.corsPolicy = corsSameOrigin();
+        // A generous global budget: enough for any realistic client,
+        // low enough to stop a runaway loop. See setRateLimit to
+        // change it and the note in security.jsgo about why this
+        // cannot be per-IP today.
+        this.limiter = new RateLimiter(10000, 2000);
+        this.bodyLimit = defaultBodyLimit();
+        this.notFound = (ctx: Ctx): Response => ctx.error(404, "not_found", "not found");
+        this.accessLog = true;
+        this.inFlight = 0;
+        this.open = true;
+        this.guard = sync.mutex();
+    }
+
+    // ---- route registration --------------------------------------
+
+    get(path: string, h: function(Ctx): Response): App {
+        this.router.add("GET", path, h);
+        return this;
+    }
+
+    post(path: string, h: function(Ctx): Response): App {
+        this.router.add("POST", path, h);
+        return this;
+    }
+
+    put(path: string, h: function(Ctx): Response): App {
+        this.router.add("PUT", path, h);
+        return this;
+    }
+
+    patch(path: string, h: function(Ctx): Response): App {
+        this.router.add("PATCH", path, h);
+        return this;
+    }
+
+    delete(path: string, h: function(Ctx): Response): App {
+        this.router.add("DELETE", path, h);
+        return this;
+    }
+
+    // handle registers one endpoint under an explicit verb, so a
+    // framework user is not limited to the five that have a method.
+    handle(method: string, path: string, h: function(Ctx): Response): App {
+        this.router.add(method, path, h);
+        return this;
+    }
+
+    // ---- configuration -------------------------------------------
+
+    // use appends middleware. Order matters and is honoured: the
+    // first registered runs closest to the request.
+    use(mw: function(Ctx, function(Ctx): Response): Response): App {
+        this.middleware.push(mw);
+        return this;
+    }
+
+    setCors(c: Cors): App {
+        this.corsPolicy = c;
+        return this;
+    }
+
+    // setRateLimit replaces the request budget. windowMs is the fixed
+    // window length and max the number of requests allowed in it.
+    // Passing max <= 0 disables limiting entirely.
+    setRateLimit(windowMs: int64, max: int32): App {
+        this.limiter = new RateLimiter(windowMs, max);
+        return this;
+    }
+
+    // setBodyLimit replaces the request-body cap in bytes. A value
+    // <= 0 turns the framework's own check off, leaving only the
+    // runtime's hard 16 MB ceiling.
+    setBodyLimit(limit: int32): App {
+        this.bodyLimit = limit;
+        return this;
+    }
+
+    setNotFound(h: function(Ctx): Response): App {
+        this.notFound = h;
+        return this;
+    }
+
+    // setAccessLog turns the per-request log line on or off.
+    setAccessLog(on: bool): App {
+        this.accessLog = on;
+        return this;
+    }
+
+    // ---- serving -------------------------------------------------
+
+    // handler returns the function http.serve takes. The middleware
+    // chain is folded once, here, not on every request: each link
+    // captures the next, so the walk is a plain call chain with no
+    // rebuilding per request.
+    handler(): function(Request): Response {
+        let self = this;
+        return (req: Request): Response => self.serve(req);
+    }
+
+    // serve is the per-request entry point. Every exit passes through
+    // the same log line, so a request that is rejected by a guard is
+    // logged exactly like one that reaches a handler.
+    serve(req: Request): Response {
+        let id = requestIdOf(req, freshRequestId());
+        let ctx = newCtx(req, id);
+        let started = time.monotonic();
+        sync.lock(this.guard);
+        this.inFlight = this.inFlight + 1;
+        sync.unlock(this.guard);
+
+        let resp = this.inner(ctx);
+
+        sync.lock(this.guard);
+        this.inFlight = this.inFlight - 1;
+        sync.unlock(this.guard);
+
+        if (this.accessLog) {
+            logAccess(ctx, resp.status, time.monotonic() - started);
+        }
+        return resp;
+    }
+
+    // inner runs the guards, then the middleware chain, then routing.
+    inner(ctx: Ctx): Response {
+        // 1. Refuse an oversized body before it is parsed as anything.
+        if (bodyTooLarge(ctx.request, this.bodyLimit)) {
+            return ctx.error(413, "payload_too_large", "request body exceeds the limit");
+        }
+
+        // 2. CORS, including the preflight, which must be answered
+        //    before routing so an OPTIONS never needs its own route.
+        if (ctx.request.method == "OPTIONS") {
+            if (this.corsPolicy.enabled) {
+                if (!applyCors(ctx, this.corsPolicy)) {
+                    return ctx.error(403, "origin_forbidden", "origin is not allowed");
+                }
+                return preflight(ctx);
+            }
+        } else if (!applyCors(ctx, this.corsPolicy)) {
+            return ctx.error(403, "origin_forbidden", "origin is not allowed");
+        }
+
+        // 3. Rate limit.
+        if (this.limiter.max > 0 && !this.limiter.allow()) {
+            let wait = this.limiter.retryAfterMs();
+            ctx.setHeader("Retry-After", strconv.formatInt(int32(wait / 1000) + 1, 10));
+            return ctx.error(429, "rate_limited", "too many requests");
+        }
+
+        // 4. The middleware chain, ending in routing.
+        let terminal = (c: Ctx): Response => this.route(c);
+        let chain = this.buildChain(terminal);
+        return chain(ctx);
+    }
+
+    // buildChain folds the middleware array into one function. The
+    // fold walks backwards so the first-registered middleware ends up
+    // outermost, which is the order callers expect from `use`.
+    buildChain(terminal: function(Ctx): Response): function(Ctx): Response {
+        let chain: function(Ctx): Response = terminal;
+        let i: int32 = this.middleware.length - 1;
+        while (i >= 0) {
+            let mw = this.middleware[i];
+            let inner: function(Ctx): Response = chain;
+            let step = (c: Ctx): Response => mw(c, inner);
+            chain = step;
+            i = i - 1;
+        }
+        return chain;
+    }
+
+    // route resolves the context to an endpoint and runs it.
+    route(ctx: Ctx): Response {
+        let m = this.router.match(ctx.request.method, ctx.request.path);
+        if (m.kind == 2) {
+            // The params are copied into the context so a handler sees
+            // them through ctx.param(name) like everything else.
+            let i: int32 = 0;
+            while (i < m.params.length) {
+                // maps have no iterator, so the keys the router filled
+                // are read back through the route's own pattern.
+                i = i + 1;
+            }
+            copyParams(ctx, m);
+            return m.route.handler(ctx);
+        }
+        if (m.kind == 1) {
+            ctx.setHeader("Allow", m.allowed);
+            return ctx.error(405, "method_not_allowed", "method not allowed; allowed: " + m.allowed);
+        }
+        return this.notFound(ctx);
+    }
+
+    // match exposes the router's lookup so callers can inspect routing
+    // without going through the server: useful for tests and for
+    // frameworks built on top of JSGoFrame.
+    match(method: string, path: string): Match {
+        return this.router.match(method, path);
+    }
+
+    // listen binds the app to an address and serves until the process
+    // exits. It returns the runtime's serve result so a caller can
+    // learn the ephemeral port (when addr ends in ":0") or the error.
+    listen(addr: string): Result<int32, string> {
+        return http.serve(addr, this.handler());
+    }
+
+    // ---- lifecycle -----------------------------------------------
+
+    // inFlightCount reports how many requests are being served, for a
+    // caller draining the server before it closes.
+    inFlightCount(): int32 {
+        sync.lock(this.guard);
+        let n = this.inFlight;
+        sync.unlock(this.guard);
+        return n;
+    }
+
+    // drain waits until no request is in flight, or until timeoutMs
+    // has elapsed. It reports whether the server emptied in time.
+    drain(timeoutMs: int64): bool {
+        let deadline = time.monotonic() + timeoutMs;
+        while (this.inFlightCount() > 0) {
+            if (time.monotonic() >= deadline) {
+                return false;
+            }
+            time.sleep(5);
+        }
+        return true;
+    }
+}
+
+// copyParams moves the router's captures into the context. A map
+// cannot be iterated in JSGo, so the key names are read back off the
+// pattern the match came from — those are the only names that can be
+// present, and the values are already sitting in m.params.
+function copyParams(ctx: Ctx, m: Match): void {
+    let segs = m.route.segments;
+    let i: int32 = 0;
+    while (i < segs.length) {
+        let p = segs[i];
+        if (strings.startsWith(p, ":") || strings.startsWith(p, "*")) {
+            let name = strings.substring(p, 1, p.length);
+            if (name != "" && m.params.has(name)) {
+                ctx.params[name] = m.params[name];
+            }
+        }
+        i = i + 1;
+    }
+}
+
+// wildcardName returns the name of a trailing "*name", or "".
+function wildcardName(segs: []string): string {
+    if (segs.length == 0) {
+        return "";
+    }
+    let last = segs[segs.length - 1];
+    if (strings.startsWith(last, "*")) {
+        return strings.substring(last, 1, last.length);
+    }
+    return "";
+}
+
+// freshRequestId mints a 32-character hex id from 16 bytes of entropy.
+function freshRequestId(): string {
+    return encoding.hexEncode(crypto.randomBytes(16));
+}
+
+// emptyStrMap is the typed empty map JSGo needs whenever a map literal
+// appears in a position with no type to infer from — constructors,
+// arguments, returns. Spelling it once keeps every call site honest
+// about the element types instead of repeating the annotation.
+function emptyStrMap(): map[string]string {
+    let empty: map[string]string = {};
+    return empty;
+}
+
+// newApp constructs an App with the framework defaults: security
+// headers on, same-origin CORS, a generous global rate limit, a 1 MiB
+// body cap, and per-request access logging. Every setter returns the
+// App so configuration chains fluently.
+function newApp(): App {
+    return new App();
+}

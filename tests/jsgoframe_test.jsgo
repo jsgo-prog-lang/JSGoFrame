@@ -1,0 +1,384 @@
+// JSGoFrame test suite. Every test drives the framework by constructing
+// Request values directly — no server, no port — so the suite is
+// order-independent and runs anywhere. Run with `jsgo test`.
+
+import "strings";
+import "testing";
+
+// ------------------------------------------------------------------
+// Query parsing
+// ------------------------------------------------------------------
+
+function TestParseQuerySplitsPairs() {
+    let q = parseQuery("a=1&b=2");
+    testing.equal(q["a"], "1", "first value");
+    testing.equal(q["b"], "2", "second value");
+    testing.equal(q.length, 2, "two entries");
+}
+
+function TestParseQueryEmpty() {
+    let q = parseQuery("");
+    testing.equal(q.length, 0, "empty query has no entries");
+    let q2 = parseQuery("?");
+    testing.equal(q2.length, 0, "lone question mark has no entries");
+}
+
+function TestParseQueryDropsPrototypeKeys() {
+    let q = parseQuery("a=1&__proto__=x&constructor=y&prototype=z");
+    testing.equal(q["a"], "1", "ordinary key survives");
+    testing.equal(q.has("__proto__"), false, "__proto__ dropped");
+    testing.equal(q.has("constructor"), false, "constructor dropped");
+    testing.equal(q.has("prototype"), false, "prototype dropped");
+}
+
+function TestParseQueryPercentDecodes() {
+    // %20 is a space; the decoder must map it through the printable
+    // table rather than leave the escape in place.
+    let q = parseQuery("name=John%20Doe");
+    testing.equal(q["name"], "John Doe", "%20 decodes to a space");
+}
+
+function TestParseQueryPlusIsSpace() {
+    let q = parseQuery("name=John+Doe");
+    testing.equal(q["name"], "John Doe", "+ decodes to a space");
+}
+
+function TestParseQueryValueWithoutEquals() {
+    let q = parseQuery("flag&b=2");
+    testing.equal(q["flag"], "", "bare key gets an empty value");
+    testing.equal(q["b"], "2", "later pair still parsed");
+}
+
+function TestParseQueryLastWriteWins() {
+    let q = parseQuery("a=1&a=2");
+    testing.equal(q["a"], "2", "repeated key keeps the last value");
+}
+
+function TestParseQueryKeepsUndecodableEscapes() {
+    // A byte outside printable ASCII is left encoded on purpose: an
+    // undecodable sequence is visible, a mis-decoded one is corruption.
+    let q = parseQuery("v=%ff");
+    testing.equal(q["v"], "%ff", "non-printable escape is left alone");
+}
+
+function TestParseQueryStripsQuestionMark() {
+    let q = parseQuery("?a=1");
+    testing.equal(q["a"], "1", "leading ? is not part of the key");
+}
+
+// ------------------------------------------------------------------
+// Routing
+// ------------------------------------------------------------------
+
+function okHandler(ctx: Ctx): Response {
+    return ctx.text(200, "ok");
+}
+
+function TestRouterExactMatch() {
+    let r = new Router();
+    r.add("GET", "/health", okHandler);
+    let m = r.match("GET", "/health");
+    testing.equal(m.kind, 2, "exact route matches");
+    let miss = r.match("POST", "/health");
+    testing.equal(miss.kind, 1, "wrong verb is a 405, not a 404");
+    testing.equal(miss.allowed, "GET", "405 names the allowed verb");
+}
+
+function TestRouterUnknownPathIs404() {
+    let r = new Router();
+    r.add("GET", "/health", okHandler);
+    let m = r.match("GET", "/nope");
+    testing.equal(m.kind, 0, "unknown path finds nothing");
+    testing.equal(m.allowed, "", "404 lists no verbs");
+}
+
+function TestRouterCapturesParams() {
+    let r = new Router();
+    r.add("GET", "/users/:id", okHandler);
+    let m = r.match("GET", "/users/42");
+    testing.equal(m.kind, 2, "parameterised route matches");
+    testing.equal(m.params["id"], "42", "param captured");
+}
+
+function TestRouterParamDoesNotMatchAcrossSegments() {
+    let r = new Router();
+    r.add("GET", "/users/:id", okHandler);
+    // :id occupies exactly one segment, so a deeper path is not a hit.
+    let m = r.match("GET", "/users/42/posts");
+    testing.equal(m.kind, 0, "extra segment is not a match");
+}
+
+function TestRouterWildcardCapturesRest() {
+    let r = new Router();
+    r.add("GET", "/files/*rest", okHandler);
+    let m = r.match("GET", "/files/a/b/c.txt");
+    testing.equal(m.kind, 2, "wildcard route matches");
+    testing.equal(m.params["rest"], "a/b/c.txt", "wildcard captured the remainder");
+}
+
+function TestRouterSpecificityBeatsOrder() {
+    // Register the general route first: registration order must not
+    // decide which one wins.
+    let r = new Router();
+    r.add("GET", "/users/:id", okHandler);
+    r.add("GET", "/users/me", okHandler);
+    let m = r.match("GET", "/users/me");
+    testing.equal(m.route.pattern, "/users/me", "literal beats parameter");
+    testing.equal(m.params.has("id"), false, "the losing route captured nothing");
+}
+
+function TestRouterDuplicateReplaces() {
+    let r = new Router();
+    r.add("GET", "/a", okHandler);
+    r.add("GET", "/a", okHandler);
+    testing.equal(r.exact.length, 1, "re-registering does not duplicate");
+}
+
+// ------------------------------------------------------------------
+// Validation
+// ------------------------------------------------------------------
+
+function TestValidatorRequired() {
+    let v = newValidator();
+    v.required("title", "");
+    testing.equal(v.ok(), false, "empty value fails required");
+    v.required("title", "  ");
+    testing.equal(v.ok(), false, "whitespace-only value fails required");
+    let v2 = newValidator();
+    v2.required("title", "milk");
+    testing.equal(v2.ok(), true, "present value passes");
+}
+
+function TestValidatorCollectsEveryProblem() {
+    // One response must carry every fault, not just the first, so a
+    // client does not have to fix-resend-discover in a loop.
+    let v = newValidator();
+    v.required("name", "");
+    v.maxLength("name", "abcdefghij", 5);
+    v.isInt("age", "not-a-number");
+    testing.equal(v.ok(), false, "validator failed");
+    testing.equal(v.allErrors().length, 3, "all three problems collected");
+}
+
+function TestValidatorRange() {
+    let v = newValidator();
+    v.isInt("age", "7");
+    v.inRange("age", "7", 1, 120);
+    testing.equal(v.ok(), true, "in-range integer passes");
+    let v2 = newValidator();
+    v2.inRange("age", "500", 1, 120);
+    testing.equal(v2.ok(), false, "out-of-range fails");
+    let v3 = newValidator();
+    v3.inRange("age", "abc", 1, 120);
+    testing.equal(v3.ok(), false, "non-integer fails a range check too");
+}
+
+function TestValidatorOneOf() {
+    let v = newValidator();
+    v.oneOf("status", "done", ["todo", "done"]);
+    testing.equal(v.ok(), true, "member passes");
+    let v2 = newValidator();
+    v2.oneOf("status", "nope", ["todo", "done"]);
+    testing.equal(v2.ok(), false, "non-member fails");
+    testing.equal(strings.contains(v2.firstError(), "todo"), true, "message lists the options");
+}
+
+function TestValidatorEmail() {
+    let v = newValidator();
+    v.isEmail("email", "ada@example.com");
+    testing.equal(v.ok(), true, "shaped address passes");
+    let v2 = newValidator();
+    v2.isEmail("email", "not-an-address");
+    testing.equal(v2.ok(), false, "unshaped address fails");
+}
+
+// ------------------------------------------------------------------
+// Responses
+// ------------------------------------------------------------------
+
+function TestResponseCarriesSecurityHeaders() {
+    let ctx = newCtx(Request("GET", "/", "", {}, ""), "reqid1");
+    let r = ctx.text(200, "hi");
+    testing.equal(r.headers["X-Content-Type-Options"], "nosniff", "nosniff set");
+    testing.equal(r.headers["X-Frame-Options"], "DENY", "framing refused");
+    testing.equal(r.headers["Referrer-Policy"], "no-referrer", "no referrer sent");
+    testing.equal(r.headers["X-Request-Id"], "reqid1", "request id echoed");
+    testing.equal(r.headers["Content-Type"], "text/plain; charset=utf-8", "content type set");
+    testing.equal(r.status, 200, "status preserved");
+    testing.equal(r.body, "hi", "body preserved");
+}
+
+function TestErrorResponseUsesStableEnvelope() {
+    let ctx = newCtx(Request("GET", "/", "", {}, ""), "rid");
+    let r = ctx.error(404, "not_found", "nope");
+    testing.equal(r.status, 404, "status");
+    testing.equal(strings.contains(r.body, "\"code\":\"not_found\""), true, "code present");
+    testing.equal(strings.contains(r.body, "\"requestId\":\"rid\""), true, "id ties to the log");
+}
+
+function TestHandlerCanAddHeader() {
+    let ctx = newCtx(Request("GET", "/", "", {}, ""), "rid");
+    ctx.setHeader("Cache-Control", "no-store");
+    let r = ctx.text(200, "hi");
+    testing.equal(r.headers["Cache-Control"], "no-store", "handler header included");
+    // The security headers must survive a handler adding its own.
+    testing.equal(r.headers["X-Content-Type-Options"], "nosniff", "security header kept");
+}
+
+function TestResponseIdIsSanitised() {
+    // A client-supplied id must not be able to inject newlines into a
+    // log line or grow without bound.
+    testing.equal(sanitizeId("abc-123_XYZ"), "abc-123_XYZ", "safe id kept whole");
+    testing.equal(strings.contains(sanitizeId("a\nb"), "\n"), false, "newline stripped");
+    testing.equal(sanitizeId(""), "", "empty stays empty");
+    let long = sanitizeId(strings.repeat("z", 200));
+    testing.equal(long.length, 64, "capped at 64 characters");
+}
+
+function TestRequestIdFallsBackToFreshEntropy() {
+    let withId = requestIdOf(Request("GET", "/", "", {"x-request-id": "trace-9"}, ""), "fresh");
+    testing.equal(withId, "trace-9", "safe client id honoured");
+    let without = requestIdOf(Request("GET", "/", "", {}, ""), "fresh");
+    testing.equal(without, "fresh", "no header means the fresh id");
+    let unsafe = requestIdOf(Request("GET", "/", "", {"x-request-id": "\n\n"}, ""), "fresh");
+    testing.equal(unsafe, "fresh", "unusable client id falls back");
+}
+
+// ------------------------------------------------------------------
+// Middleware chain
+// ------------------------------------------------------------------
+
+function TestMiddlewareRunsInRegistrationOrder() {
+    let app = new App();
+    app.setAccessLog(false);
+    app.get("/x", (ctx: Ctx): Response => ctx.text(200, "done"));
+    app.use((ctx: Ctx, next: function(Ctx): Response): Response => {
+            ctx.setHeader("X-First", "1");
+            return next(ctx);
+        });
+    app.use((ctx: Ctx, next: function(Ctx): Response): Response => {
+            ctx.setHeader("X-Second", "2");
+            return next(ctx);
+        });
+    let h = app.handler();
+    let r = h(Request("GET", "/x", "", {}, ""));
+    testing.equal(r.status, 200, "request handled");
+    testing.equal(r.headers["X-First"], "1", "first middleware ran");
+    testing.equal(r.headers["X-Second"], "2", "second middleware ran");
+}
+
+function TestMiddlewareMayShortCircuit() {
+    // A middleware that answers without calling next must be able to
+    // stop the chain — that is how auth and rate limits work.
+    let app = new App();
+    app.setAccessLog(false);
+    app.get("/secret", (ctx: Ctx): Response => ctx.text(200, "secret"));
+    app.use((ctx: Ctx, next: function(Ctx): Response): Response => {
+            return ctx.error(401, "unauthorized", "no");
+        });
+    let h = app.handler();
+    let r = h(Request("GET", "/secret", "", {}, ""));
+    testing.equal(r.status, 401, "middleware answered instead of the route");
+    testing.equal(strings.contains(r.body, "unauthorized"), true, "its body is the one sent");
+}
+
+function TestNotFoundGoesThroughTheHandler() {
+    let app = new App();
+    app.setAccessLog(false);
+    let h = app.handler();
+    let r = h(Request("GET", "/missing", "", {}, ""));
+    testing.equal(r.status, 404, "unknown path is 404");
+    testing.equal(r.headers.has("X-Request-Id"), true, "even a 404 carries an id");
+}
+
+function TestBodyLimitRejectsOversizedPayload() {
+    let app = new App();
+    app.setAccessLog(false);
+    app.setBodyLimit(8);
+    app.post("/upload", (ctx: Ctx): Response => ctx.text(200, "ok"));
+    let h = app.handler();
+    let small = h(Request("POST", "/upload", "", {}, "1234"));
+    testing.equal(small.status, 200, "payload within the limit is accepted");
+    let big = h(Request("POST", "/upload", "", {}, "1234567890"));
+    testing.equal(big.status, 413, "payload over the limit is refused");
+}
+
+// ------------------------------------------------------------------
+// CORS
+// ------------------------------------------------------------------
+
+function TestCorsDisabledByDefault() {
+    let ctx = newCtx(Request("GET", "/", "", {"origin": "https://evil.test"}, ""), "rid");
+    testing.equal(applyCors(ctx, corsSameOrigin()), true, "same-origin policy never refuses");
+    testing.equal(ctx.out.has("Access-Control-Allow-Origin"), false, "and adds no CORS header");
+}
+
+function TestCorsAllowsListedOrigin() {
+    let c = corsWith(["https://app.test"], ["GET", "POST"], ["Content-Type"]);
+    let ctx = newCtx(Request("GET", "/", "", {"origin": "https://app.test"}, ""), "rid");
+    testing.equal(applyCors(ctx, c), true, "listed origin allowed");
+    testing.equal(ctx.out.get("Access-Control-Allow-Origin"), "https://app.test", "origin echoed");
+    testing.equal(ctx.out.get("Vary"), "Origin", "response varies on Origin");
+}
+
+function TestCorsRefusesUnlistedOrigin() {
+    let c = corsWith(["https://app.test"], ["GET"], []);
+    let ctx = newCtx(Request("GET", "/", "", {"origin": "https://evil.test"}, ""), "rid");
+    testing.equal(applyCors(ctx, c), false, "unlisted origin refused");
+}
+
+function TestCorsOriginMatchIsExact() {
+    // A prefix match would let https://app.test.evil.test through.
+    let c = corsWith(["https://app.test"], ["GET"], []);
+    let ctx = newCtx(Request("GET", "/", "", {"origin": "https://app.test.evil.test"}, ""), "rid");
+    testing.equal(applyCors(ctx, c), false, "suffix trick does not pass");
+}
+
+// ------------------------------------------------------------------
+// Rate limiting
+// ------------------------------------------------------------------
+
+function TestRateLimiterAllowsUpToTheLimit() {
+    let l = new RateLimiter(60000, 3);
+    testing.equal(l.allow(), true, "1st allowed");
+    testing.equal(l.allow(), true, "2nd allowed");
+    testing.equal(l.allow(), true, "3rd allowed");
+    testing.equal(l.allow(), false, "4th refused");
+    testing.equal(l.retryAfterMs() > 0, true, "a refused caller is told when to retry");
+}
+
+// ------------------------------------------------------------------
+// Dispatch end to end
+// ------------------------------------------------------------------
+
+function TestDispatchRoutesParamsAndMethod() {
+    let app = new App();
+    app.setAccessLog(false);
+    app.get("/users/:id", (ctx: Ctx): Response => ctx.text(200, ctx.param("id")));
+    let h = app.handler();
+    let r = h(Request("GET", "/users/77", "", {}, ""));
+    testing.equal(r.status, 200, "routed");
+    testing.equal(r.body, "77", "handler saw the captured param");
+    let wrongVerb = h(Request("DELETE", "/users/77", "", {}, ""));
+    testing.equal(wrongVerb.status, 405, "wrong verb is 405");
+    testing.equal(wrongVerb.headers["Allow"], "GET", "Allow header set");
+}
+
+function TestDispatchExposesQueryToHandler() {
+    let app = new App();
+    app.setAccessLog(false);
+    app.get("/search", (ctx: Ctx): Response => ctx.text(200, ctx.queryValue("q")));
+    let h = app.handler();
+    let r = h(Request("GET", "/search", "q=hello+world", {}, ""));
+    testing.equal(r.body, "hello world", "query decoded and reachable");
+}
+
+function TestDispatchExposesHeadersCaseInsensitively() {
+    let app = new App();
+    app.setAccessLog(false);
+    app.get("/h", (ctx: Ctx): Response => ctx.text(200, ctx.header("Content-Type")));
+    let h = app.handler();
+    // The runtime lowercases header names on arrival.
+    let r = h(Request("GET", "/h", "", {"content-type": "application/json"}, ""));
+    testing.equal(r.body, "application/json", "header found by any case");
+}

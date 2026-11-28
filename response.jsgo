@@ -1,0 +1,87 @@
+// JSGoFrame — response builders.
+//
+// These are methods on Ctx rather than free functions, and the choice
+// is forced as much as it is aesthetic: a top-level function named
+// `json` lowers to the C symbol jsgo_json, which collides with the
+// runtime's own jsgo_json type, so the build fails even though the
+// checker accepts it. A method lowers to jsgo_Ctx_json instead, and
+// the call site reads the way an Express handler reads —
+// `ctx.json(200, body)` rather than a bare helper with the context as
+// its first argument.
+//
+// Every builder assembles the complete header map itself. That is not
+// a style choice: maps cannot be iterated or merged in JSGo, so a
+// helper that wanted to add one header to an existing set could not
+// read the old ones back. The framework therefore owns every response
+// header, and a handler adds its own through ctx.setHeader, which the
+// builders fold in before constructing the Response value.
+//
+// Each builder also stamps the security headers and the request id, so
+// a handler that forgets them still sends them.
+
+import "json";
+
+// json builds a JSON response.
+function (ctx: Ctx) json(status: int32, body: string): Response {
+    return ctx.buildResponse(status, "application/json; charset=utf-8", body);
+}
+
+// text builds a plain-text response.
+function (ctx: Ctx) text(status: int32, body: string): Response {
+    return ctx.buildResponse(status, "text/plain; charset=utf-8", body);
+}
+
+// html builds an HTML response. The body is written by the caller;
+// nothing in JSGoFrame interpolates untrusted input into markup.
+function (ctx: Ctx) html(status: int32, body: string): Response {
+    return ctx.buildResponse(status, "text/html; charset=utf-8", body);
+}
+
+// noContent answers 204 with an empty body.
+function (ctx: Ctx) noContent(): Response {
+    return ctx.buildResponse(204, "", "");
+}
+
+// redirect answers with a Location header. The status is a parameter
+// because 302 (temporary) and 301 (permanent) mean different things,
+// and a framework that picked one would be guessing.
+function (ctx: Ctx) redirect(status: int32, location: string): Response {
+    ctx.setHeader("Location", location);
+    return ctx.buildResponse(status, "text/plain; charset=utf-8", "");
+}
+
+// ErrorBody is the {"error": ..., "code": ..., "requestId": ...}
+// envelope every failure uses. A stable shape lets a client branch on
+// `code` instead of matching prose, and the id ties the response back
+// to the log line that produced it.
+struct ErrorBody {
+    error: string;
+    code: string;
+    requestId: string;
+}
+
+// error builds the standard failure envelope.
+function (ctx: Ctx) error(status: int32, code: string, message: string): Response {
+    return ctx.json(status, json.stringify(ErrorBody(message, code, ctx.requestId)));
+}
+
+// buildResponse assembles status, headers and body. Security headers
+// come first, then whatever the handler added through setHeader, then
+// the content type — last write wins, so a handler that deliberately
+// overrides a security header can, but has to mean it.
+function (ctx: Ctx) buildResponse(status: int32, contentType: string, body: string): Response {
+    let h: Headers = new Headers();
+    applySecurityHeaders(h);
+    let i: int32 = 0;
+    let n: int32 = ctx.out.ks.length;
+    while (i < n) {
+        let k = ctx.out.ks[i];
+        h.set(k, ctx.out.vs[k]);
+        i = i + 1;
+    }
+    if (contentType != "") {
+        h.set("Content-Type", contentType);
+    }
+    h.set("X-Request-Id", ctx.requestId);
+    return Response(status, h.toMap(), body);
+}

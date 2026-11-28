@@ -1,0 +1,254 @@
+// JSGoFrame — routing.
+//
+// Express walks every registered route in registration order until one
+// matches, so a large route table gets slower the more routes it has,
+// and a route registered early can shadow a later, more specific one.
+//
+// JSGoFrame splits the work in two: a pattern-free path goes to a map
+// lookup (O(1)), and only patterns with parameters or a wildcard are
+// walked. When several patterns match, the most specific wins — the
+// one with the most literal segments — so registration order never
+// decides the answer.
+
+import "strings";
+
+// Route is one registered endpoint.
+struct Route {
+    method: string;
+    pattern: string;
+    segments: []string;
+    handler: function(Ctx): Response;
+    hasParams: bool;
+}
+
+// How a request met the table. JSGo has no top-level constants, so
+// these are plain integers documented here and used at the call sites.
+//   0 = MatchNone: no route shares this path
+//   1 = MatchWrongMethod: the path exists, the verb does not
+//   2 = MatchOk: the exact endpoint
+
+// Match is the result of a lookup.
+struct Match {
+    kind: int32;
+    route: Route;
+    params: map[string]string;
+    // allowed collects the verbs the path does accept, so a 405 can
+    // name them instead of guessing.
+    allowed: string;
+}
+
+// Router holds the table.
+class Router {
+    exact: map[string]Route;
+    patterns: []Route;
+    // paths remembers every distinct path seen, which is what lets a
+    // 405 list the verbs a path accepts without iterating a map.
+    paths: []string;
+    verbs: map[string]string;
+
+    constructor() {
+        let noExact: map[string]Route = {};
+        this.exact = noExact;
+        this.patterns = [];
+        this.paths = [];
+        let noVerbs: map[string]string = {};
+        this.verbs = noVerbs;
+    }
+
+    // add registers one endpoint. A duplicate method+pattern replaces
+    // the earlier registration rather than shadowing it, so the last
+    // write wins predictably and no dead route is left behind.
+    add(method: string, pattern: string, h: function(Ctx): Response): void {
+        let segs = splitPath(pattern);
+        let hasParams = false;
+        let i: int32 = 0;
+        while (i < segs.length) {
+            let s = segs[i];
+            if (strings.startsWith(s, ":") || strings.startsWith(s, "*")) {
+                hasParams = true;
+            }
+            i = i + 1;
+        }
+        let r = Route(method, pattern, segs, h, hasParams);
+        let key = method + " " + pattern;
+        if (!hasParams) {
+            this.exact[key] = r;
+        } else {
+            this.patterns.push(r);
+        }
+        // Remember the path and its verbs for the 405 answer.
+        let pkey = pattern;
+        if (!this.verbs.has(pkey)) {
+            this.paths.push(pkey);
+            this.verbs[pkey] = method;
+        } else {
+            this.verbs[pkey] = this.verbs[pkey] + "," + method;
+        }
+    }
+
+    // match finds the endpoint for a request.
+    match(method: string, path: string): Match {
+        // 1. The fast path: a pattern-free route with this exact verb.
+        let key = method + " " + path;
+        if (this.exact.has(key)) {
+            let r = this.exact[key];
+            return Match(2, r, emptyStrMap(), "");
+        }
+
+        // 2. Walk the patterns, keeping the most specific match.
+        let best: int32 = -1;
+        let bestScore: int32 = -1;
+        let bestParams = emptyStrMap();
+        let j: int32 = 0;
+        let m: int32 = this.patterns.length;
+        while (j < m) {
+            let r = this.patterns[j];
+            let p = emptyStrMap();
+            if (r.segments.length > 0 && matches(r, path, p)) {
+                let score = specificity(r);
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = j;
+                    bestParams = p;
+                }
+            }
+            j = j + 1;
+        }
+        if (best >= 0 && this.patterns[best].method == method) {
+            return Match(2, this.patterns[best], bestParams, "");
+        }
+
+        // 3. The path is known but the verb is not: 405, not 404.
+        let allowed = this.allowedFor(path);
+        if (allowed != "") {
+            return Match(1, Route("", "", [], noHandler(), false), emptyStrMap(), allowed);
+        }
+        return Match(0, Route("", "", [], noHandler(), false), emptyStrMap(), "");
+    }
+
+    // allowedFor lists the verbs a path accepts. It compares against
+    // the recorded path patterns; a path that only a parameterised
+    // route could answer is found through the same walk match() uses.
+    allowedFor(path: string): string {
+        // Exact-path routes: probe the verbs this framework registers.
+        let verbs = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+        let found: string = "";
+        let i: int32 = 0;
+        while (i < verbs.length) {
+            let key = verbs[i] + " " + path;
+            if (this.exact.has(key)) {
+                if (found != "") {
+                    found = found + ", ";
+                }
+                found = found + verbs[i];
+            }
+            i = i + 1;
+        }
+        if (found != "") {
+            return found;
+        }
+        // Parameterised routes: ask each one whether it would have
+        // matched this path under some other verb.
+        let j: int32 = 0;
+        while (j < this.patterns.length) {
+            let r = this.patterns[j];
+            let p = emptyStrMap();
+            if (matches(r, path, p)) {
+                if (found != "") {
+                    found = found + ", ";
+                }
+                found = found + r.method;
+            }
+            j = j + 1;
+        }
+        return found;
+    }
+}
+
+// noHandler is the placeholder in a Match that carries no route. It is
+// never called: kind != MatchOk means dispatch never reaches it.
+function noHandler(): function(Ctx): Response {
+    return (ctx: Ctx): Response => ctx.error(404, "not_found", "not found");
+}
+
+// splitPath splits a path or pattern into segments. The leading empty
+// segment from a leading slash is kept so "/" and "" stay distinct.
+function splitPath(p: string): []string {
+    return strings.split(p, "/");
+}
+
+// matches reports whether a route's pattern covers a request path,
+// filling params as it goes. A trailing "*" swallows the remainder.
+function matches(r: Route, path: string, out: map[string]string): bool {
+    let segs = splitPath(path);
+    let pat = r.segments;
+    let i: int32 = 0;
+    while (i < pat.length) {
+        let p = pat[i];
+        if (strings.startsWith(p, "*")) {
+            // Wildcard: every remaining segment belongs to it, joined
+            // back together without a leading slash so a value reads
+            // "a/b" rather than "/a/b". An empty remainder still
+            // matches — "/files" and "/files/" answer the same route.
+            let wild = strings.substring(p, 1, p.length);
+            let rest = joinRest(segs, i);
+            if (wild != "") {
+                out[wild] = rest;
+            }
+            return true;
+        }
+        if (i >= segs.length) {
+            return false;
+        }
+        let actual = segs[i];
+        if (strings.startsWith(p, ":")) {
+            let named = strings.substring(p, 1, p.length);
+            if (named != "") {
+                out[named] = actual;
+            }
+        } else if (p != actual) {
+            return false;
+        }
+        i = i + 1;
+    }
+    // Every pattern segment was consumed; the path must be too, or it
+    // carries trailing segments the pattern did not ask for.
+    return i == segs.length;
+}
+
+// joinRest re-joins segments from index on with "/" and no leading
+// slash — the value a trailing "*name" captures.
+function joinRest(segs: []string, from: int32): string {
+    if (from >= segs.length) {
+        return "";
+    }
+    let out: string = "";
+    let i: int32 = from;
+    while (i < segs.length) {
+        if (i > from) {
+            out = out + "/";
+        }
+        out = out + segs[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+// specificity scores how literal a pattern is: each non-parameter
+// segment adds one, a wildcard subtracts one. Higher wins, so
+// "/users/me" beats "/users/:id" beats "/users/*rest" regardless of
+// the order they were registered in.
+function specificity(r: Route): int32 {
+    let score: int32 = 0;
+    let i: int32 = 0;
+    while (i < r.segments.length) {
+        let s = r.segments[i];
+        if (strings.startsWith(s, "*")) {
+            score = score - 1;
+        } else if (!strings.startsWith(s, ":")) {
+            score = score + 1;
+        }
+        i = i + 1;
+    }
+    return score;
+}
