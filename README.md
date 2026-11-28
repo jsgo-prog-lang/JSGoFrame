@@ -54,19 +54,22 @@ import "json";
 function main() {
     let app = JSGoFrame.newApp();
 
-    // A route with a path parameter.
-    app.get("/users/:id", (ctx: JSGoFrame.Ctx): JSGoFrame.Response => {
+    // A route with a path parameter. The handler's parameter type is
+    // inferred from app.get's signature, so you never need to spell
+    // JSGoFrame.Ctx yourself.
+    app.get("/users/:id", (ctx) => {
         let id = ctx.param("id");
         return ctx.json(200, json.stringify({"id": id}));
     });
 
-    // Middleware: runs before every handler on its path.
-    app.use("/api", (ctx: JSGoFrame.Ctx): bool => {
+    // Middleware: runs before every handler on its path. It receives
+    // the context and the next handler; returning without calling
+    // next(ctx) short-circuits the chain.
+    app.use((ctx, next) => {
         if (ctx.header("authorization") == "") {
-            ctx.error(401, "unauthorized", "missing Authorization header");
-            return false;          // short-circuit: handler never runs
+            return ctx.error(401, "unauthorized", "missing Authorization header");
         }
-        return true;
+        return next(ctx);
     });
 
     let r = app.listen("127.0.0.1:8080");
@@ -132,10 +135,10 @@ Every builder stamps the security headers, your `setHeader` additions, and `X-Re
 ## Middleware
 
 ```jsgo
-app.use("/api", (ctx: JSGoFrame.Ctx): bool => { ...; return true; });
+app.use((ctx, next) => { ...; return next(ctx); });
 ```
 
-Middleware is a plain function returning `bool`. `true` continues to the next middleware and then the handler; `false` stops the chain and the handler never runs. The response you built (usually an `error`) is what goes out. Middleware is collected per path prefix and runs outermost-first.
+Middleware is a plain function `function(Ctx, function(Ctx): Response): Response`. It receives the context and the next handler; returning without calling `next(ctx)` short-circuits the chain (the response you built is what goes out). Middleware runs in registration order, outermost-first.
 
 ```jsgo
 let m = app.match("GET", "/api/users/42");   // { kind, route, params, allowed }
