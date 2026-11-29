@@ -211,15 +211,16 @@ class App {
     // route resolves the context to an endpoint and runs it.
     route(ctx: Ctx): Response {
         let m = this.router.match(ctx.request.method, ctx.request.path);
-        if (m.kind == 2) {
-            copyParams(ctx, m);
-            return m.route.handler(ctx);
+        match (m.kind) {
+            case 2:
+                copyParams(ctx, m);
+                return m.route.handler(ctx);
+            case 1:
+                ctx.setHeader("Allow", m.allowed);
+                return ctx.error(405, "method_not_allowed", "method not allowed; allowed: " + m.allowed);
+            default:
+                return this.notFound(ctx);
         }
-        if (m.kind == 1) {
-            ctx.setHeader("Allow", m.allowed);
-            return ctx.error(405, "method_not_allowed", "method not allowed; allowed: " + m.allowed);
-        }
-        return this.notFound(ctx);
     }
 
     // match exposes the router's lookup so callers can inspect routing
