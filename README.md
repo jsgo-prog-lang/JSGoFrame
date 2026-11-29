@@ -8,7 +8,7 @@ import "JSGoFrame";
 function main() {
     let app = JSGoFrame.newApp();
 
-    app.get("/", (ctx: JSGoFrame.Ctx): JSGoFrame.Response => {
+    app.get("/", (ctx) => {
         return ctx.text(200, "hello, world");
     });
 
@@ -65,7 +65,7 @@ function main() {
     // Middleware: runs before every handler on its path. It receives
     // the context and the next handler; returning without calling
     // next(ctx) short-circuits the chain.
-    app.use((ctx, next) => {
+    app.use((ctx: Ctx, next: function(Ctx): Response): Response => {
         if (ctx.header("authorization") == "") {
             return ctx.error(401, "unauthorized", "missing Authorization header");
         }
