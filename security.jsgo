@@ -13,7 +13,6 @@
 // global bucket, which still caps total load — and documents how to
 // key it on an API token instead.
 
-import "strconv";
 import "strings";
 import "sync";
 import "time";
@@ -94,7 +93,7 @@ function applyCors(ctx: Ctx, c: Cors): bool {
         ctx.setHeader("Access-Control-Allow-Headers", strings.join(c.headers, ", "));
     }
     if (c.maxAge > 0) {
-        ctx.setHeader("Access-Control-Max-Age", strconv.formatInt(c.maxAge, 10));
+        ctx.setHeader("Access-Control-Max-Age", `${c.maxAge}`);
     }
     return true;
 }
@@ -103,13 +102,10 @@ function applyCors(ctx: Ctx, c: Cors): bool {
 // matches everything; otherwise the comparison is exact, because a
 // prefix or substring match is how origin checks get bypassed.
 function originAllowed(origin: string, allowed: []string): bool {
-    let i: int32 = 0;
-    let n: int32 = allowed.length;
-    while (i < n) {
-        if (allowed[i] == "*" || allowed[i] == origin) {
+    for (a in allowed) {
+        if (a == "*" || a == origin) {
             return true;
         }
-        i = i + 1;
     }
     return false;
 }
@@ -119,12 +115,8 @@ function originAllowed(origin: string, allowed: []string): bool {
 function preflight(ctx: Ctx): Response {
     let h: Headers = new Headers();
     applySecurityHeaders(h);
-    let i: int32 = 0;
-    let n: int32 = ctx.out.ks.length;
-    while (i < n) {
-        let k = ctx.out.ks[i];
+    for (k in ctx.out.ks) {
         h.set(k, ctx.out.vs[k]);
-        i = i + 1;
     }
     h.set("X-Request-Id", ctx.requestId);
     return Response(204, h.toMap(), "");

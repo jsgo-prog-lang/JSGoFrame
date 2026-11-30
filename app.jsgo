@@ -8,8 +8,6 @@
 import "crypto";
 import "encoding";
 import "http";
-import "strconv";
-import "strings";
 import "sync";
 import "time";
 
@@ -163,6 +161,7 @@ class App {
     inner(ctx: Ctx): Response {
         // 1. Refuse an oversized body before it is parsed as anything.
         if (bodyTooLarge(ctx.request, this.bodyLimit)) {
+            logGuard(ctx, "body_limit", 413);
             return ctx.error(413, "payload_too_large", "request body exceeds the limit");
         }
 
@@ -171,18 +170,21 @@ class App {
         if (ctx.request.method == "OPTIONS") {
             if (this.corsPolicy.enabled) {
                 if (!applyCors(ctx, this.corsPolicy)) {
+                    logGuard(ctx, "origin_forbidden", 403);
                     return ctx.error(403, "origin_forbidden", "origin is not allowed");
                 }
                 return preflight(ctx);
             }
         } else if (!applyCors(ctx, this.corsPolicy)) {
+            logGuard(ctx, "origin_forbidden", 403);
             return ctx.error(403, "origin_forbidden", "origin is not allowed");
         }
 
         // 3. Rate limit.
         if (this.limiter.max > 0 && !this.limiter.allow()) {
             let wait = this.limiter.retryAfterMs();
-            ctx.setHeader("Retry-After", strconv.formatInt(int32(wait / 1000) + 1, 10));
+            ctx.setHeader("Retry-After", `${int32(wait / 1000) + 1}`);
+            logGuard(ctx, "rate_limiter", 429);
             return ctx.error(429, "rate_limited", "too many requests");
         }
 
@@ -208,19 +210,12 @@ class App {
         return chain;
     }
 
-    // route resolves the context to an endpoint and runs it.
+    // route resolves the context to an endpoint and runs it. The
+    // match itself lives in router.jsgo: MatchKind is file-scoped, so
+    // the cases can only be named where the enum is declared.
     route(ctx: Ctx): Response {
         let m = this.router.match(ctx.request.method, ctx.request.path);
-        match (m.kind) {
-            case 2:
-                copyParams(ctx, m);
-                return m.route.handler(ctx);
-            case 1:
-                ctx.setHeader("Allow", m.allowed);
-                return ctx.error(405, "method_not_allowed", "method not allowed; allowed: " + m.allowed);
-            default:
-                return this.notFound(ctx);
-        }
+        return dispatch(m, ctx, this.notFound);
     }
 
     // match exposes the router's lookup so callers can inspect routing
@@ -260,37 +255,6 @@ class App {
         }
         return true;
     }
-}
-
-// copyParams moves the router's captures into the context. A map
-// cannot be iterated in JSGo, so the key names are read back off the
-// pattern the match came from — those are the only names that can be
-// present, and the values are already sitting in m.params.
-function copyParams(ctx: Ctx, m: Match): void {
-    let segs = m.route.segments;
-    let i: int32 = 0;
-    while (i < segs.length) {
-        let p = segs[i];
-        if (strings.startsWith(p, ":") || strings.startsWith(p, "*")) {
-            let name = strings.substring(p, 1, p.length);
-            if (name != "" && m.params.has(name)) {
-                ctx.params[name] = m.params[name];
-            }
-        }
-        i = i + 1;
-    }
-}
-
-// wildcardName returns the name of a trailing "*name", or "".
-function wildcardName(segs: []string): string {
-    if (segs.length == 0) {
-        return "";
-    }
-    let last = segs[segs.length - 1];
-    if (strings.startsWith(last, "*")) {
-        return strings.substring(last, 1, last.length);
-    }
-    return "";
 }
 
 // freshRequestId mints a 32-character hex id from 16 bytes of entropy.

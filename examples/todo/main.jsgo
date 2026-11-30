@@ -86,14 +86,14 @@ function main() {
                 let g = database.get(s, "todos", id);
                 if (g.isOk()) {
                     if (!first) {
-                        out = out + ",";
+                        out = `${out},`;
                     }
-                    out = out + json.stringify(Todo(id, g.value()));
+                    out = `${out}${json.stringify(Todo(id, g.value()))}`;
                     first = false;
                 }
                 i = i + 1;
             }
-            out = out + "]";
+            out = `${out}]`;
             return ctx.json(200, out);
         });
 

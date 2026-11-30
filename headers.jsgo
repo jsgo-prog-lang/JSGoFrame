@@ -1,7 +1,7 @@
 // JSGoFrame — response headers.
 //
 // JSGo maps expose only has/delete/get/set/length: there is no map
-// iterator (for-in is not in the grammar). Two consequences shape
+// iterator (for-in covers arrays, not maps). Two consequences shape
 // this file:
 //
 //   - a map cannot be copied or merged, so a helper that wants to add
@@ -50,12 +50,8 @@ class Headers {
     // toMap rebuilds the full map in insertion order.
     toMap(): map[string]string {
         let out: map[string]string = {};
-        let i: int32 = 0;
-        let n: int32 = this.ks.length;
-        while (i < n) {
-            let k = this.ks[i];
+        for (k in this.ks) {
             out[k] = this.vs[k];
-            i = i + 1;
         }
         return out;
     }

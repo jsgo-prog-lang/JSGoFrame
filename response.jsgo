@@ -72,12 +72,8 @@ function (ctx: Ctx) error(status: int32, code: string, message: string): Respons
 function (ctx: Ctx) buildResponse(status: int32, contentType: string, body: string): Response {
     let h: Headers = new Headers();
     applySecurityHeaders(h);
-    let i: int32 = 0;
-    let n: int32 = ctx.out.ks.length;
-    while (i < n) {
-        let k = ctx.out.ks[i];
+    for (k in ctx.out.ks) {
         h.set(k, ctx.out.vs[k]);
-        i = i + 1;
     }
     if (contentType != "") {
         h.set("Content-Type", contentType);

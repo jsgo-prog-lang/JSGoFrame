@@ -29,7 +29,7 @@ class Validator {
     // required rejects an empty or whitespace-only value.
     required(name: string, value: string): Validator {
         if (strings.trim(value) == "") {
-            this.fail(name + " is required");
+            this.fail(`${name} is required`);
         }
         return this;
     }
@@ -37,7 +37,7 @@ class Validator {
     // minLength rejects a value shorter than n characters.
     minLength(name: string, value: string, n: int32): Validator {
         if (value.length < n) {
-            this.fail(name + " must be at least " + strconv.formatInt(n, 10) + " characters");
+            this.fail(`${name} must be at least ${n} characters`);
         }
         return this;
     }
@@ -47,7 +47,7 @@ class Validator {
     // merely a data-quality issue.
     maxLength(name: string, value: string, n: int32): Validator {
         if (value.length > n) {
-            this.fail(name + " must be at most " + strconv.formatInt(n, 10) + " characters");
+            this.fail(`${name} must be at most ${n} characters`);
         }
         return this;
     }
@@ -55,15 +55,13 @@ class Validator {
     // oneOf rejects a value outside an allowed set.
     oneOf(name: string, value: string, allowed: []string): Validator {
         let found = false;
-        let i: int32 = 0;
-        while (i < allowed.length) {
-            if (allowed[i] == value) {
+        for (a in allowed) {
+            if (a == value) {
                 found = true;
             }
-            i = i + 1;
         }
         if (!found) {
-            this.fail(name + " must be one of: " + joinList(allowed));
+            this.fail(`${name} must be one of: ${joinList(allowed)}`);
         }
         return this;
     }
@@ -71,7 +69,7 @@ class Validator {
     // isInt rejects a value that is not a base-10 int32.
     isInt(name: string, value: string): Validator {
         if (!parseInt32(value).isOk()) {
-            this.fail(name + " must be an integer");
+            this.fail(`${name} must be an integer`);
         }
         return this;
     }
@@ -82,12 +80,12 @@ class Validator {
     inRange(name: string, value: string, lo: int32, hi: int32): Validator {
         let parsed = parseInt32(value);
         if (!parsed.isOk()) {
-            this.fail(name + " must be an integer between " + strconv.formatInt(lo, 10) + " and " + strconv.formatInt(hi, 10));
+            this.fail(`${name} must be an integer between ${lo} and ${hi}`);
             return this;
         }
         let n = parsed.value();
         if (n < lo || n > hi) {
-            this.fail(name + " must be between " + strconv.formatInt(lo, 10) + " and " + strconv.formatInt(hi, 10));
+            this.fail(`${name} must be between ${lo} and ${hi}`);
         }
         return this;
     }
@@ -99,12 +97,12 @@ class Validator {
     isEmail(name: string, value: string): Validator {
         let at = strings.indexOf(value, "@");
         if (at <= 0 || at >= value.length - 1) {
-            this.fail(name + " must be an email address");
+            this.fail(`${name} must be an email address`);
             return this;
         }
         let dot = strings.indexOf(value, ".");
         if (dot < 0 || dot < at) {
-            this.fail(name + " must be an email address");
+            this.fail(`${name} must be an email address`);
         }
         return this;
     }
@@ -115,7 +113,7 @@ class Validator {
     // handling outside the validator.
     custom(name: string, ok: bool, message: string): Validator {
         if (!ok) {
-            this.fail(name + " " + message);
+            this.fail(`${name} ${message}`);
         }
         return this;
     }
@@ -149,13 +147,13 @@ function newValidator(): Validator {
 // joinList renders a set as "a, b, c" for an error message.
 function joinList(items: []string): string {
     let out: string = "";
-    let i: int32 = 0;
-    while (i < items.length) {
-        if (i > 0) {
-            out = out + ", ";
+    let first = true;
+    for (item in items) {
+        if (!first) {
+            out = `${out}, `;
         }
-        out = out + items[i];
-        i = i + 1;
+        out = `${out}${item}`;
+        first = false;
     }
     return out;
 }

@@ -66,6 +66,20 @@ function TestParseQueryStripsQuestionMark() {
     testing.equal(q["a"], "1", "leading ? is not part of the key");
 }
 
+function TestQueryIntParsesAndPropagates() {
+    let ok = newCtx(Request("GET", "/", "page=42", {}, ""), "rid");
+    let n = ok.queryInt("page");
+    testing.equal(n.isOk(), true, "numeric query parses");
+    testing.equal(n.value(), 42, "parsed value");
+    let missing = newCtx(Request("GET", "/", "", {}, ""), "rid");
+    let m = missing.queryInt("page");
+    testing.equal(m.isOk(), false, "absent query is an Error");
+    let bad = newCtx(Request("GET", "/", "page=abc", {}, ""), "rid");
+    let b = bad.queryInt("page");
+    testing.equal(b.isOk(), false, "malformed query is an Error");
+    testing.equal(strings.contains(b.error(), "invalid syntax"), true, "parse message survives");
+}
+
 // ------------------------------------------------------------------
 // Routing
 // ------------------------------------------------------------------
@@ -78,9 +92,9 @@ function TestRouterExactMatch() {
     let r = new Router();
     r.add("GET", "/health", okHandler);
     let m = r.match("GET", "/health");
-    testing.equal(m.kind, 2, "exact route matches");
+    testing.equal(m.kind, matchKindOk(), "exact route matches");
     let miss = r.match("POST", "/health");
-    testing.equal(miss.kind, 1, "wrong verb is a 405, not a 404");
+    testing.equal(miss.kind, matchKindWrongMethod(), "wrong verb is a 405, not a 404");
     testing.equal(miss.allowed, "GET", "405 names the allowed verb");
 }
 
@@ -88,7 +102,7 @@ function TestRouterUnknownPathIs404() {
     let r = new Router();
     r.add("GET", "/health", okHandler);
     let m = r.match("GET", "/nope");
-    testing.equal(m.kind, 0, "unknown path finds nothing");
+    testing.equal(m.kind, matchKindNone(), "unknown path finds nothing");
     testing.equal(m.allowed, "", "404 lists no verbs");
 }
 
@@ -96,7 +110,7 @@ function TestRouterCapturesParams() {
     let r = new Router();
     r.add("GET", "/users/:id", okHandler);
     let m = r.match("GET", "/users/42");
-    testing.equal(m.kind, 2, "parameterised route matches");
+    testing.equal(m.kind, matchKindOk(), "parameterised route matches");
     testing.equal(m.params["id"], "42", "param captured");
 }
 
@@ -105,14 +119,14 @@ function TestRouterParamDoesNotMatchAcrossSegments() {
     r.add("GET", "/users/:id", okHandler);
     // :id occupies exactly one segment, so a deeper path is not a hit.
     let m = r.match("GET", "/users/42/posts");
-    testing.equal(m.kind, 0, "extra segment is not a match");
+    testing.equal(m.kind, matchKindNone(), "extra segment is not a match");
 }
 
 function TestRouterWildcardCapturesRest() {
     let r = new Router();
     r.add("GET", "/files/*rest", okHandler);
     let m = r.match("GET", "/files/a/b/c.txt");
-    testing.equal(m.kind, 2, "wildcard route matches");
+    testing.equal(m.kind, matchKindOk(), "wildcard route matches");
     testing.equal(m.params["rest"], "a/b/c.txt", "wildcard captured the remainder");
 }
 
@@ -132,6 +146,31 @@ function TestRouterDuplicateReplaces() {
     r.add("GET", "/a", okHandler);
     r.add("GET", "/a", okHandler);
     testing.equal(r.exact.length, 1, "re-registering does not duplicate");
+    // The same must hold for a parameterised pattern, where the
+    // table is an array and a stale entry would shadow the new one.
+    r.add("GET", "/p/:id", okHandler);
+    r.add("GET", "/p/:id", (ctx: Ctx): Response => ctx.text(200, "replaced"));
+    testing.equal(r.patterns.length, 1, "parameterised re-registration does not duplicate");
+    let m = r.match("GET", "/p/1");
+    let body = m.route.handler(newCtx(Request("GET", "/p/1", "", {}, ""), "rid")).body;
+    testing.equal(body, "replaced", "the last registration wins");
+}
+
+function TestRouterVerbsShareAPathShape() {
+    // The classic REST shape: one parameterised path, several verbs.
+    // Each verb must reach its own handler — not just the first one
+    // registered — and a verb nobody registered must still be a 405.
+    let r = new Router();
+    r.add("GET", "/api/todos/:id", okHandler);
+    r.add("DELETE", "/api/todos/:id", okHandler);
+    r.add("POST", "/api/todos/:id", okHandler);
+    testing.equal(r.match("GET", "/api/todos/7").kind, matchKindOk(), "GET answers");
+    testing.equal(r.match("DELETE", "/api/todos/7").kind, matchKindOk(), "DELETE answers");
+    testing.equal(r.match("POST", "/api/todos/7").kind, matchKindOk(), "POST answers");
+    let wrong = r.match("PUT", "/api/todos/7");
+    testing.equal(wrong.kind, matchKindWrongMethod(), "an unregistered verb is a 405");
+    testing.equal(wrong.allowed, "GET, DELETE, POST", "the 405 names every verb that path takes");
+    testing.equal(r.match("GET", "/api/todos/7").params["id"], "7", "the winner still captured the param");
 }
 
 // ------------------------------------------------------------------

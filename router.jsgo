@@ -21,11 +21,17 @@ struct Route {
     hasParams: bool;
 }
 
-// How a request met the table. JSGo has no top-level constants, so
-// these are plain integers documented here and used at the call sites.
-//   0 = MatchNone: no route shares this path
-//   1 = MatchWrongMethod: the path exists, the verb does not
-//   2 = MatchOk: the exact endpoint
+// How a request met the table. A unit-only enum is an int32 alias
+// (D-93), so Match.kind stays an int32 while every call site reads
+// as a name rather than a bare number.
+//   MatchNone: no route shares this path
+//   MatchWrongMethod: the path exists, the verb does not
+//   MatchOk: the exact endpoint
+//
+// The enum is file-scoped (D-93): only this file can name MatchKind.
+// dispatch below keeps the match statement here for the same reason,
+// and the matchKind* helpers re-export the values for tests.
+enum MatchKind { MatchNone; MatchWrongMethod; MatchOk; }
 
 // Match is the result of a lookup.
 struct Match {
@@ -35,6 +41,52 @@ struct Match {
     // allowed collects the verbs the path does accept, so a 405 can
     // name them instead of guessing.
     allowed: string;
+}
+
+// matchKind* expose the enum values to other files in the package.
+// JSGo enums are file-scoped, so tests cannot write MatchKind.MatchOk;
+// these functions return the same int32 constants.
+function matchKindNone(): int32 {
+    return MatchKind.MatchNone;
+}
+
+function matchKindWrongMethod(): int32 {
+    return MatchKind.MatchWrongMethod;
+}
+
+function matchKindOk(): int32 {
+    return MatchKind.MatchOk;
+}
+
+// dispatch runs the endpoint a lookup found. It lives next to the
+// enum because match cases must be compile-time constants visible in
+// the same file — App.route delegates here for that reason.
+function dispatch(m: Match, ctx: Ctx, notFound: function(Ctx): Response): Response {
+    match(m.kind) {
+    case MatchKind.MatchOk:
+        copyParams(ctx, m);
+        return m.route.handler(ctx);
+    case MatchKind.MatchWrongMethod:
+        ctx.setHeader("Allow", m.allowed);
+        return ctx.error(405, "method_not_allowed", `method not allowed; allowed: ${m.allowed}`);
+    default:
+        return notFound(ctx);
+    }
+}
+
+// copyParams moves the router's captures into the context. A map
+// cannot be iterated in JSGo, so the key names are read back off the
+// pattern the match came from — those are the only names that can be
+// present, and the values are already sitting in m.params.
+function copyParams(ctx: Ctx, m: Match): void {
+    for (p in m.route.segments) {
+        if (strings.startsWith(p, ":") || strings.startsWith(p, "*")) {
+            let name = strings.substring(p, 1, p.length);
+            if (name != "" && m.params.has(name)) {
+                ctx.params[name] = m.params[name];
+            }
+        }
+    }
 }
 
 // Router holds the table.
@@ -61,19 +113,27 @@ class Router {
     add(method: string, pattern: string, h: function(Ctx): Response): void {
         let segs = splitPath(pattern);
         let hasParams = false;
-        let i: int32 = 0;
-        while (i < segs.length) {
-            let s = segs[i];
+        for (s in segs) {
             if (strings.startsWith(s, ":") || strings.startsWith(s, "*")) {
                 hasParams = true;
             }
-            i = i + 1;
         }
         let r = Route(method, pattern, segs, h, hasParams);
-        let key = method + " " + pattern;
+        let key = `${method} ${pattern}`;
         if (!hasParams) {
             this.exact[key] = r;
         } else {
+            // Replace an earlier registration of the same
+            // method+pattern so the last write wins here exactly as
+            // it does in the exact-path map — a duplicate would
+            // otherwise shadow the new handler and stay behind it.
+            let kept: []Route = [];
+            for (e in this.patterns) {
+                if (! (e.method == method && e.pattern == pattern)) {
+                    kept.push(e);
+                }
+            }
+            this.patterns = kept;
             this.patterns.push(r);
         }
         // Remember the path and its verbs for the 405 answer.
@@ -82,20 +142,25 @@ class Router {
             this.paths.push(pkey);
             this.verbs[pkey] = method;
         } else {
-            this.verbs[pkey] = this.verbs[pkey] + "," + method;
+            this.verbs[pkey] = `${this.verbs[pkey]},${method}`;
         }
     }
 
     // match finds the endpoint for a request.
     match(method: string, path: string): Match {
         // 1. The fast path: a pattern-free route with this exact verb.
-        let key = method + " " + path;
+        let key = `${method} ${path}`;
         if (this.exact.has(key)) {
             let r = this.exact[key];
-            return Match(2, r, emptyStrMap(), "");
+            return Match(MatchKind.MatchOk, r, emptyStrMap(), "");
         }
 
-        // 2. Walk the patterns, keeping the most specific match.
+        // 2. Walk the patterns, keeping the most specific match whose
+        //    verb is the request's. Several verbs routinely share one
+        //    path shape (/todos/:id answers GET and DELETE), so the
+        //    verb has to be part of the walk: picking the most
+        //    specific pattern first and rejecting it afterwards would
+        //    405 every verb but the one registered first.
         let best: int32 = -1;
         let bestScore: int32 = -1;
         let bestParams = emptyStrMap();
@@ -104,7 +169,7 @@ class Router {
         while (j < m) {
             let r = this.patterns[j];
             let p = emptyStrMap();
-            if (r.segments.length > 0 && matches(r, path, p)) {
+            if (r.segments.length > 0 && r.method == method && matches(r, path, p)) {
                 let score = specificity(r);
                 if (score > bestScore) {
                     bestScore = score;
@@ -114,16 +179,16 @@ class Router {
             }
             j = j + 1;
         }
-        if (best >= 0 && this.patterns[best].method == method) {
-            return Match(2, this.patterns[best], bestParams, "");
+        if (best >= 0) {
+            return Match(MatchKind.MatchOk, this.patterns[best], bestParams, "");
         }
 
         // 3. The path is known but the verb is not: 405, not 404.
         let allowed = this.allowedFor(path);
         if (allowed != "") {
-            return Match(1, Route("", "", [], noHandler(), false), emptyStrMap(), allowed);
+            return Match(MatchKind.MatchWrongMethod, Route("", "", [], noHandler(), false), emptyStrMap(), allowed);
         }
-        return Match(0, Route("", "", [], noHandler(), false), emptyStrMap(), "");
+        return Match(MatchKind.MatchNone, Route("", "", [], noHandler(), false), emptyStrMap(), "");
     }
 
     // allowedFor lists the verbs a path accepts. It compares against
@@ -133,33 +198,28 @@ class Router {
         // Exact-path routes: probe the verbs this framework registers.
         let verbs = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
         let found: string = "";
-        let i: int32 = 0;
-        while (i < verbs.length) {
-            let key = verbs[i] + " " + path;
+        for (v in verbs) {
+            let key = `${v} ${path}`;
             if (this.exact.has(key)) {
                 if (found != "") {
-                    found = found + ", ";
+                    found = `${found}, `;
                 }
-                found = found + verbs[i];
+                found = `${found}${v}`;
             }
-            i = i + 1;
         }
         if (found != "") {
             return found;
         }
         // Parameterised routes: ask each one whether it would have
         // matched this path under some other verb.
-        let j: int32 = 0;
-        while (j < this.patterns.length) {
-            let r = this.patterns[j];
+        for (r in this.patterns) {
             let p = emptyStrMap();
             if (matches(r, path, p)) {
                 if (found != "") {
-                    found = found + ", ";
+                    found = `${found}, `;
                 }
-                found = found + r.method;
+                found = `${found}${r.method}`;
             }
-            j = j + 1;
         }
         return found;
     }
@@ -226,9 +286,9 @@ function joinRest(segs: []string, from: int32): string {
     let i: int32 = from;
     while (i < segs.length) {
         if (i > from) {
-            out = out + "/";
+            out = `${out}/`;
         }
-        out = out + segs[i];
+        out = `${out}${segs[i]}`;
         i = i + 1;
     }
     return out;
@@ -240,15 +300,12 @@ function joinRest(segs: []string, from: int32): string {
 // the order they were registered in.
 function specificity(r: Route): int32 {
     let score: int32 = 0;
-    let i: int32 = 0;
-    while (i < r.segments.length) {
-        let s = r.segments[i];
+    for (s in r.segments) {
         if (strings.startsWith(s, "*")) {
             score = score - 1;
         } else if (!strings.startsWith(s, ":")) {
             score = score + 1;
         }
-        i = i + 1;
     }
     return score;
 }

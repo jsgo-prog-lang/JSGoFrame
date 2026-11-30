@@ -22,10 +22,10 @@ Express is a great starting point, and JSGoFrame borrows its shape: a small `App
 
 - **Security headers on every response, by default.** `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Content-Security-Policy` and friends are stamped by every response builder. You do not opt in; you opt out per route if you must.
 - **No silent coercion.** JSGo has no implicit conversions, so a handler that returns the wrong type fails to compile. Validation errors are collected, not thrown.
-- **Errors are values.** There is no `try/catch` and no unhandled rejection. A handler returns a `Response`; middleware returns `false` to short-circuit. Nothing throws across the boundary.
+- **Errors are values.** There is no `try/catch` and no unhandled rejection. A handler returns a `Response`; middleware short-circuits by returning without calling `next(ctx)`. Nothing throws across the boundary.
 - **Request IDs everywhere.** Every request gets an `X-Request-Id` (honouring a safe client-supplied one), echoed on the response and written to the access log, so a response can be traced back to a log line.
 - **Honest about limits.** JSGo's HTTP server exposes no peer address, so JSGoFrame ships a **global** fixed-window rate limiter and says so. It does not pretend to do per-IP limiting.
-- **No `next()` callback.** Middleware is a plain function returning `bool`. Short-circuiting is a return value, not a forgotten call.
+- **No `next()` callback.** Middleware is a plain function `function(Ctx, function(Ctx): Response): Response`. Short-circuiting is a return value, not a forgotten call.
 
 ## Install
 
@@ -87,7 +87,7 @@ app.post(path, handler);
 app.put(path, handler);
 app.delete(path, handler);
 app.patch(path, handler);
-app.route("OPTIONS", path, handler);   // any method
+app.handle("OPTIONS", path, handler);   // any method
 ```
 
 Paths may contain:
@@ -98,7 +98,7 @@ Paths may contain:
 Routing is **specificity-ordered**, not registration-ordered: `/users/:id` beats `/users/*`, and `/users/admin` beats `/users/:id`. Registering a second handler for the same method and path replaces the first.
 
 ```jsgo
-let m = app.match("GET", "/users/42");   // { found, handler, params }
+let m = app.match("GET", "/users/42");   // { kind, route, params, allowed }
 ```
 
 ## The context
@@ -115,6 +115,7 @@ Every handler receives a `Ctx`:
 | `ctx.out` | response headers accumulated by `setHeader` |
 | `ctx.param(name)` | a captured path parameter (or `""`) |
 | `ctx.queryValue(name)` | a query value (or `""`) |
+| `ctx.queryInt(name)` | a query value parsed as `int32` (`Result`) |
 | `ctx.header(name)` | a request header, case-insensitively (or `""`) |
 | `ctx.setHeader(name, value)` | add a response header |
 
@@ -148,10 +149,10 @@ let m = app.match("GET", "/api/users/42");   // { kind, route, params, allowed }
 
 ```jsgo
 JSGoFrame.applySecurityHeaders(headers);   // the full default set
-JSGoFrame.corsSameOrigin();               // same-origin only (default)
-JSGoFrame.corsOpen();                    // any origin
+JSGoFrame.corsSameOrigin();                // same-origin only (default)
+JSGoFrame.corsOpen();                      // any origin
 JSGoFrame.corsWith(origins, methods, headers);
-JSGoFrame.preflight(ctx, cors);           // answers an OPTIONS preflight
+JSGoFrame.preflight(ctx);                  // answers an OPTIONS preflight
 ```
 
 `Cors` is a struct (`enabled`, `origins`, `methods`, `headers`, `credentials`, `maxAge`). Build one with `corsSameOrigin()`, `corsOpen()`, or `corsWith(origins, methods, headers)`. Origin matching is exact — `"https://app.example.com"` does **not** match `"https://app.example.com.evil.test"`. Unlisted origins get no `Access-Control-Allow-Origin` header, so the browser blocks the request.
@@ -168,7 +169,7 @@ v.required("title", body);
 v.minLength("title", body, 3);
 v.maxLength("title", body, 200);
 v.inRange("age", age, 0, 120);
-v.oneOf("status", status, "open", "closed");
+v.oneOf("status", status, ["open", "closed"]);
 v.isEmail("contact", email);
 if (!v.ok()) {
     return ctx.error(400, "validation_failed", v.firstError());
@@ -181,7 +182,7 @@ if (!v.ok()) {
 
 ```jsgo
 JSGoFrame.logAccess(ctx, status, durationMs);   // one structured line
-JSGoFrame.logGuard(ctx, "rate_limiter");        // "guard triggered: rate_limiter"
+JSGoFrame.logGuard(ctx, "rate_limiter", 429);   // "msg=blocked reason=rate_limiter ..."
 ```
 
 Access lines include method, path, status, duration, and request id. Guards (rate limit, CORS refusal, body limit) log a separate line so they are easy to grep for.

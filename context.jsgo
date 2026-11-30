@@ -8,13 +8,14 @@
 //
 // Two language constraints shape the design:
 //
-//   - maps have no iterator (for-in is not in the grammar), so a
+//   - maps have no iterator (for-in covers arrays, not maps), so a
 //     missing key is a runtime error rather than a lookup miss. Every
 //     read goes through .has first.
 //   - the runtime lowercases every request header name on arrival
 //     (jsgo_runtime.c), so header lookup is an exact match on the
 //     lowercased ask — no iteration and no case table needed.
 
+import "strconv";
 import "strings";
 
 // Printable ASCII 0x20..0x7E as one literal string. JSGo has no
@@ -63,6 +64,18 @@ function (ctx: Ctx) queryValue(name: string): string {
         return ctx.query[name];
     }
     return "";
+}
+
+// queryInt returns a query parameter parsed as int32. A missing or
+// malformed value is an Error, so a handler can either `?` it through
+// a Result-returning helper or branch on the message.
+function (ctx: Ctx) queryInt(name: string): Result<int32, string> {
+    let raw = ctx.queryValue(name);
+    if (raw == "") {
+        return Error(`missing ${name}`);
+    }
+    let n = strconv.parseInt(raw) ?;
+    return Ok(n);
 }
 
 // header returns a request header, matched case-insensitively. The
@@ -154,10 +167,7 @@ function parseQuery(raw: string): map[string]string {
         return out;
     }
     let pairs = strings.split(s, "&");
-    let i: int32 = 0;
-    let n: int32 = pairs.length;
-    while (i < n) {
-        let pair = pairs[i];
+    for (pair in pairs) {
         if (pair != "") {
             let eq = strings.indexOf(pair, "=");
             let k: string = pair;
@@ -172,7 +182,6 @@ function parseQuery(raw: string): map[string]string {
                 out[k] = v;
             }
         }
-        i = i + 1;
     }
     return out;
 }
@@ -199,7 +208,7 @@ function urlDecode(s: string): string {
     while (i < n) {
         let c = strings.charAt(s, i);
         if (c == "+") {
-            out = out + " ";
+            out = `${out} `;
             i = i + 1;
         } else if (c == "%" && i + 2 < n) {
             let hi = hexVal(strings.charAt(s, i + 1));
@@ -207,18 +216,18 @@ function urlDecode(s: string): string {
             if (hi >= 0 && lo >= 0) {
                 let b = hi * 16 + lo;
                 if (b >= 0x20 && b <= 0x7e) {
-                    out = out + strings.charAt(printableTable(), b - 0x20);
+                    out = `${out}${strings.charAt(printableTable(), b - 0x20)}`;
                     i = i + 3;
                 } else {
-                    out = out + c;
+                    out = `${out}${c}`;
                     i = i + 1;
                 }
             } else {
-                out = out + c;
+                out = `${out}${c}`;
                 i = i + 1;
             }
         } else {
-            out = out + c;
+            out = `${out}${c}`;
             i = i + 1;
         }
     }
