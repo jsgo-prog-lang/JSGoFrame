@@ -1,6 +1,6 @@
 module = "JSGoFrame"
 
-language = "0.1"
+language = "0.3.2"
 
 [build]
 entry = "app.jsgo"

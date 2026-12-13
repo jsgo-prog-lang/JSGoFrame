@@ -1,14 +1,4 @@
 // JSGoFrame — request validation.
-//
-// Express validates nothing: `req.params` and `req.query` are plain
-// strings and every handler re-implements its own checks, usually
-// inconsistently, usually after the data is already in use. Zod or
-// Joi has to be pulled in, and the schema lives apart from the
-// handler it protects.
-//
-// A Validator collects every problem rather than stopping at the
-// first, so one response can tell the caller everything that is wrong
-// instead of making them fix, resend, and discover the next fault.
 
 import "strconv";
 import "strings";
@@ -20,16 +10,15 @@ class Validator {
         this.problems = [];
     }
 
-    // fail records one problem. Every check funnels through it so the
-    // message shape stays consistent.
-    fail(message: string): void {
+    // addProblem records one problem
+    addProblem(message: string) {
         this.problems.push(message);
     }
 
     // required rejects an empty or whitespace-only value.
     required(name: string, value: string): Validator {
         if (strings.trim(value) == "") {
-            this.fail(`${name} is required`);
+            this.addProblem(`${name} is required`);
         }
         return this;
     }
@@ -37,17 +26,15 @@ class Validator {
     // minLength rejects a value shorter than n characters.
     minLength(name: string, value: string, n: int32): Validator {
         if (value.length < n) {
-            this.fail(`${name} must be at least ${n} characters`);
+            this.addProblem(`${name} must be at least ${n} characters`);
         }
         return this;
     }
 
-    // maxLength rejects a value longer than n characters. It exists
-    // because an unbounded field is a memory-exhaustion vector, not
-    // merely a data-quality issue.
+    // maxLength rejects a value longer than n characters.
     maxLength(name: string, value: string, n: int32): Validator {
         if (value.length > n) {
-            this.fail(`${name} must be at most ${n} characters`);
+            this.addProblem(`${name} must be at most ${n} characters`);
         }
         return this;
     }
@@ -61,7 +48,7 @@ class Validator {
             }
         }
         if (!found) {
-            this.fail(`${name} must be one of: ${joinList(allowed)}`);
+            this.addProblem(`${name} must be one of: ${joinList(allowed)}`);
         }
         return this;
     }
@@ -69,53 +56,44 @@ class Validator {
     // isInt rejects a value that is not a base-10 int32.
     isInt(name: string, value: string): Validator {
         if (!parseInt32(value).isOk()) {
-            this.fail(`${name} must be an integer`);
+            this.addProblem(`${name} must be an integer`);
         }
         return this;
     }
 
-    // inRange rejects a value outside [lo, hi]. A non-integer fails
-    // too, so the two checks can never disagree about whether a value
-    // is acceptable.
+    // inRange rejects a value outside [lo, hi].
     inRange(name: string, value: string, lo: int32, hi: int32): Validator {
         let parsed = parseInt32(value);
         if (!parsed.isOk()) {
-            this.fail(`${name} must be an integer between ${lo} and ${hi}`);
+            this.addProblem(`${name} must be an integer between ${lo} and ${hi}`);
             return this;
         }
         let n = parsed.value();
         if (n < lo || n > hi) {
-            this.fail(`${name} must be between ${lo} and ${hi}`);
+            this.addProblem(`${name} must be between ${lo} and ${hi}`);
         }
         return this;
     }
 
-    // isEmail rejects a value not shaped like an address. It is a
-    // shape check, not a mailbox verifier: no local part can be
-    // confirmed without sending mail, so the check does not pretend
-    // otherwise.
+    // isEmail rejects a value not shaped like an address.
     isEmail(name: string, value: string): Validator {
         let at = strings.indexOf(value, "@");
         if (at <= 0 || at >= value.length - 1) {
-            this.fail(`${name} must be an email address`);
+            this.addProblem(`${name} must be an email address`);
             return this;
         }
         let dot = strings.indexOf(value, ".");
         if (dot < 0 || dot < at) {
-            this.fail(`${name} must be an email address`);
+            this.addProblem(`${name} must be an email address`);
         }
         return this;
     }
 
-    // custom records a caller-supplied problem when a condition
-    // fails. It is the escape hatch for rules JSGoFrame does not know,
-    // so a domain constraint never has to fall back to raw string
-    // handling outside the validator.
-    custom(name: string, ok: bool, message: string): Validator {
+    // custom records a caller-supplied problem.
+    custom(name: string, ok: bool, message: string) {
         if (!ok) {
-            this.fail(`${name} ${message}`);
+            this.addProblem(`${name} ${message}`);
         }
-        return this;
     }
 
     // ok reports whether every check passed.
@@ -123,9 +101,7 @@ class Validator {
         return this.problems.length == 0;
     }
 
-    // firstError returns the first problem, or "" when valid. The
-    // common API answer is one message; the full list stays available
-    // for a client that wants every fault at once.
+    // firstError returns the first problem.
     firstError(): string {
         if (this.problems.length == 0) {
             return "";
@@ -158,10 +134,7 @@ function joinList(items: []string): string {
     return out;
 }
 
-// parseInt32 converts a decimal int32, reporting failure as a Result
-// rather than a sentinel. A sentinel would collide with a legitimate
-// value, which is exactly the bug this language's Result type exists
-// to prevent.
+// parseInt32 converts a decimal int32.
 function parseInt32(v: string): Result<int32, string> {
     if (v == "") {
         return Error("empty");

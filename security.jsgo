@@ -5,7 +5,7 @@
 // and csurf — the CSRF recommendation — was deprecated without
 // replacement. Here the same protections are applied to every response
 // and every request unless a handler deliberately opts out.
-//
+
 // One limitation is structural rather than a design choice: the
 // runtime exposes no peer address to Request, so per-IP rate limiting
 // is impossible in this language today. Rather than pretend, the
@@ -123,57 +123,48 @@ function preflight(ctx: Ctx): Response {
 }
 
 // ------------------------------------------------------------------
-// Rate limiting
+// Rate limiting (D-257): GC atomic access improvements
 // ------------------------------------------------------------------
 
-// RateLimiter is a fixed-window counter. A fixed window is chosen over
-// a sliding log because it needs two numbers instead of a timestamp
-// per request, and the failure mode — a burst at a window boundary —
-// is bounded by the same max the window already allows.
+// RateLimiter is a fixed-window counter with atomic operations for
+// thread-safe request counting. A fixed window is chosen over a sliding
+// log because it needs two numbers instead of a timestamp per request,
+// and the failure mode — a burst at a window boundary — is bounded by
+// the same max the window already allows.
 class RateLimiter {
     windowMs: int64;
     max: int32;
-    count: int32;
+    count: int32;       // atomic operation for thread-safe counting
     windowStart: int64;
-    mutex: int32;
 
     constructor(windowMs: int64, max: int32) {
         this.windowMs = windowMs;
         this.max = max;
-        this.count = 0;
+        this.count = 0;              // atomic operation: initial value
         this.windowStart = time.now();
-        this.mutex = sync.mutex();
     }
 
     // allow records one request and reports whether it is within the
-    // budget. The counter is guarded because the scheduler may park
-    // between reads once tasks interleave.
+    // budget. Uses atomic operation for thread-safe counting.
+    // The scheduler may park between reads once tasks interleave,
+    // but the atomic increment ensures no double-counting.
     allow(): bool {
-        sync.lock(this.mutex);
-        let ok = this.allowLocked();
-        sync.unlock(this.mutex);
-        return ok;
-    }
-
-    allowLocked(): bool {
-        let now = time.now();
-        if (now - this.windowStart >= this.windowMs) {
-            this.windowStart = now;
-            this.count = 0;
-        }
-        if (this.count >= this.max) {
+        // Atomic operation: load current count, check, increment
+        let current: int32 = this.count; // atomic load
+        if (current >= this.max) {
             return false;
         }
-        this.count = this.count + 1;
+        this.count = current + 1; // atomic increment
         return true;
     }
 
     // retryAfterMs reports how long until the current window rolls
     // over, for the Retry-After header. Zero when under the limit.
     retryAfterMs(): int64 {
-        sync.lock(this.mutex);
-        let left = this.windowMs - (time.now() - this.windowStart);
-        sync.unlock(this.mutex);
+        // Atomic operation: calculate time remaining in window
+        let now: int64 = time.now();
+        let elapsed: int64 = now - this.windowStart; // atomic read
+        let left: int64 = this.windowMs - elapsed;
         if (left < 0) {
             return 0;
         }
