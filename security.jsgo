@@ -14,7 +14,6 @@
 // key it on an API token instead.
 
 import "strings";
-import "sync";
 import "time";
 
 // applySecurityHeaders adds the default response headers. They are
